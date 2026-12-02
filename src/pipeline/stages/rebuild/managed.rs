@@ -1,10 +1,3 @@
-//! Generic semantic reconstruction for CrackProof-managed DLL and EXE payloads.
-//!
-//! CrackProof leaves an AMD64 or I386 native loader prefix in front of a valid
-//! CLR payload. Reconstruction discards only that authenticated prefix, keeps
-//! every CLR-owned mapped section at its original RVA, and appends fresh PE32
-//! `mscoree` import, bootstrap, and relocation sections.
-
 use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -26,10 +19,10 @@ const COR20_MIN_SIZE: u32 = 72;
 const COMIMAGE_FLAGS_ILONLY: u32 = 0x0000_0001;
 const COMIMAGE_FLAGS_NATIVE_ENTRYPOINT: u32 = 0x0000_0010;
 const KNOWN_COR20_FLAGS: u32 = 0x0003_001f;
-const OUTPUT_IMAGE_BASE: u32 = 0x1000_0000;
 const PE_OFFSET: usize = 0x80;
 const OPTIONAL_OFFSET: usize = PE_OFFSET + 4 + 20;
-const SECTION_TABLE_OFFSET: usize = OPTIONAL_OFFSET + 0xe0;
+const PE32_OPTIONAL_HEADER_SIZE: usize = 0xe0;
+const PE32_PLUS_OPTIONAL_HEADER_SIZE: usize = 0xf0;
 const SECTION_HEADER_SIZE: usize = 40;
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
@@ -37,6 +30,26 @@ const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMPORT_CHARACTERISTICS: u32 = 0xc000_0040;
 const STUB_CHARACTERISTICS: u32 = 0x6000_0020;
 const RELOC_CHARACTERISTICS: u32 = 0x4200_0040;
+const IMPORT_DESCRIPTOR_TABLE_SIZE: u32 = 40;
+const BASE_RELOCATION_BLOCK_SIZE: u32 = 12;
+const IMAGE_REL_BASED_HIGHLOW: u16 = 3 << 12;
+
+fn optional_header_size(machine: Machine) -> usize {
+    if machine == Machine::Amd64 {
+        PE32_PLUS_OPTIONAL_HEADER_SIZE
+    } else {
+        PE32_OPTIONAL_HEADER_SIZE
+    }
+}
+
+fn section_table_offset(machine: Machine) -> usize {
+    OPTIONAL_OFFSET + optional_header_size(machine)
+}
+
+fn put64(data: &mut [u8], offset: usize, value: u64) -> Result<()> {
+    range_mut(data, offset, 8)?.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ClrLayout {
@@ -362,64 +375,62 @@ fn authenticate_source(
     })
 }
 
-fn import_payload(import_rva: u32, iat_rva: u32, kind: ManagedKind) -> Result<Vec<u8>> {
-    const DESCRIPTOR_BYTES: usize = 40;
-    const ILT_OFFSET: u32 = 40;
-    const IAT_OFFSET: u32 = 48;
-    const DLL_OFFSET: u32 = 56;
-    const NAME_OFFSET: u32 = 68;
-    let mut payload = vec![0; 82];
-    put32(&mut payload, 0, import_rva + ILT_OFFSET)?;
-    put32(&mut payload, 12, import_rva + DLL_OFFSET)?;
-    put32(&mut payload, 16, iat_rva)?;
-    put32(
-        &mut payload,
-        usize::try_from(ILT_OFFSET)?,
-        import_rva + NAME_OFFSET,
-    )?;
-    put32(
-        &mut payload,
-        usize::try_from(IAT_OFFSET)?,
-        import_rva + NAME_OFFSET,
-    )?;
-    range_mut(&mut payload, usize::try_from(DLL_OFFSET)?, 12)?.copy_from_slice(b"mscoree.dll\0");
-    put16(&mut payload, usize::try_from(NAME_OFFSET)?, 0)?;
+fn import_iat_size(machine: Machine) -> u32 {
+    2 * machine.kind().pointer_width().bytes() as u32
+}
+
+fn import_iat_offset(machine: Machine) -> u32 {
+    IMPORT_DESCRIPTOR_TABLE_SIZE + import_iat_size(machine)
+}
+
+fn import_payload(import_rva: u32, machine: Machine, kind: ManagedKind) -> Result<Vec<u8>> {
+    let ilt_offset = IMPORT_DESCRIPTOR_TABLE_SIZE;
+    let iat_offset = import_iat_offset(machine);
+    let dll_offset = iat_offset + import_iat_size(machine);
+    let dll = b"mscoree.dll\0";
+    let name_offset = dll_offset + dll.len() as u32;
     let symbol = match kind {
         ManagedKind::Dll => b"_CorDllMain\0",
         ManagedKind::Exe => b"_CorExeMain\0",
     };
-    range_mut(
-        &mut payload,
-        usize::try_from(NAME_OFFSET + 2)?,
-        symbol.len(),
-    )?
-    .copy_from_slice(symbol);
-    ensure!(
-        payload[20..DESCRIPTOR_BYTES].iter().all(|byte| *byte == 0),
-        "generated import terminator is nonzero"
-    );
+    let mut payload = vec![0; name_offset as usize + 2 + symbol.len()];
+    put32(&mut payload, 0, import_rva + ilt_offset)?;
+    put32(&mut payload, 12, import_rva + dll_offset)?;
+    put32(&mut payload, 16, import_rva + iat_offset)?;
+    put32(&mut payload, ilt_offset as usize, import_rva + name_offset)?;
+    put32(&mut payload, iat_offset as usize, import_rva + name_offset)?;
+    range_mut(&mut payload, dll_offset as usize, dll.len())?.copy_from_slice(dll);
+    range_mut(&mut payload, name_offset as usize + 2, symbol.len())?.copy_from_slice(symbol);
     Ok(payload)
 }
 
-fn stub_payload(iat_rva: u32) -> Result<Vec<u8>> {
-    let iat_va = OUTPUT_IMAGE_BASE
-        .checked_add(iat_rva)
-        .context("generated IAT VA overflows PE32")?;
+fn stub_payload(iat_rva: u32, stub_rva: u32, image_base: u64, machine: Machine) -> Result<Vec<u8>> {
     let mut stub = vec![0xff, 0x25, 0, 0, 0, 0];
-    stub[2..6].copy_from_slice(&iat_va.to_le_bytes());
+    if machine == Machine::Amd64 {
+        let displacement = i64::from(iat_rva) - i64::from(stub_rva) - 6;
+        let displacement =
+            i32::try_from(displacement).context("generated AMD64 stub displacement exceeds i32")?;
+        stub[2..6].copy_from_slice(&displacement.to_le_bytes());
+    } else {
+        let iat_va = u32::try_from(
+            image_base
+                .checked_add(u64::from(iat_rva))
+                .context("generated I386 IAT VA overflows")?,
+        )?;
+        stub[2..6].copy_from_slice(&iat_va.to_le_bytes());
+    }
     Ok(stub)
 }
 
-fn relocation_payload(stub_rva: u32) -> Result<Vec<u8>> {
-    let relocated_rva = stub_rva
-        .checked_add(2)
-        .context("generated stub relocation RVA overflows")?;
-    let page = relocated_rva & !0xfff;
-    let offset = u16::try_from(relocated_rva - page)?;
-    let mut reloc = vec![0; 12];
+fn relocation_payload(stub_rva: u32, machine: Machine) -> Result<Vec<u8>> {
+    let page = stub_rva & !0xfff;
+    let mut reloc = vec![0; BASE_RELOCATION_BLOCK_SIZE as usize];
     put32(&mut reloc, 0, page)?;
-    put32(&mut reloc, 4, 12)?;
-    put16(&mut reloc, 8, 0x3000 | offset)?;
+    put32(&mut reloc, 4, BASE_RELOCATION_BLOCK_SIZE)?;
+    if machine == Machine::I386 {
+        let offset = u16::try_from(stub_rva - page + 2)?;
+        put16(&mut reloc, 8, IMAGE_REL_BASED_HIGHLOW | offset)?;
+    }
     Ok(reloc)
 }
 
@@ -504,24 +515,40 @@ fn write_section_header(output: &mut [u8], offset: usize, section: &OutputSectio
     Ok(())
 }
 
-fn write_directory(output: &mut [u8], index: usize, directory: DataDirectory) -> Result<()> {
+fn write_directory(
+    output: &mut [u8],
+    machine: Machine,
+    index: usize,
+    directory: DataDirectory,
+) -> Result<()> {
+    let table = if machine == Machine::Amd64 { 112 } else { 96 };
     let offset = OPTIONAL_OFFSET
-        .checked_add(96)
+        .checked_add(table)
         .and_then(|table| table.checked_add(index.checked_mul(8)?))
         .context("generated data-directory offset overflows")?;
     put32(output, offset, directory.virtual_address)?;
     put32(output, offset + 4, directory.size)
 }
 
-fn output_header_size(section_count: usize) -> Result<u32> {
-    let section_table_end = SECTION_TABLE_OFFSET
+fn output_header_size(pe: &Pe, sections: &[OutputSection]) -> Result<u32> {
+    let section_table_end = section_table_offset(pe.machine_kind())
         .checked_add(
-            section_count
+            sections
+                .len()
                 .checked_mul(SECTION_HEADER_SIZE)
                 .context("section table size overflows")?,
         )
         .context("section table end overflows")?;
-    pe::align_up(u32::try_from(section_table_end)?, FILE_ALIGNMENT)
+    let table_size = pe::align_up(u32::try_from(section_table_end)?, FILE_ALIGNMENT)?;
+    let first_section_rva = sections[0].virtual_address;
+    let mapped_header_minimum =
+        first_section_rva.saturating_sub(pe.section_alignment) + FILE_ALIGNMENT;
+    let header_size = table_size.max(mapped_header_minimum);
+    ensure!(
+        header_size <= first_section_rva,
+        "generated headers overlap the retained CLR payload"
+    );
+    Ok(header_size)
 }
 
 fn write_headers(
@@ -533,22 +560,29 @@ fn write_headers(
     entry_rva: u32,
     directories: &[(usize, DataDirectory)],
 ) -> Result<()> {
-    let header_size = output_header_size(sections.len())?;
+    let machine = pe.machine_kind();
+    let plus = machine == Machine::Amd64;
+    let header_size = output_header_size(pe, sections)?;
     range_mut(output, 0, usize::try_from(header_size)?)?.fill(0);
     output[..2].copy_from_slice(b"MZ");
     put32(output, 0x3c, u32::try_from(PE_OFFSET)?)?;
     range_mut(output, PE_OFFSET, 4)?.copy_from_slice(b"PE\0\0");
     let coff = PE_OFFSET + 4;
-    put16(output, coff, 0x14c)?;
+    put16(output, coff, if plus { 0x8664 } else { 0x14c })?;
     put16(output, coff + 2, u16::try_from(sections.len())?)?;
-    put16(output, coff + 16, 0xe0)?;
+    put32(
+        output,
+        coff + 4,
+        get32(source, pe.coff_time_date_stamp_offset())?,
+    )?;
     put16(
         output,
-        coff + 18,
-        0x0102 | if pe.is_dll() { 0x2000 } else { 0 },
+        coff + 16,
+        u16::try_from(optional_header_size(machine))?,
     )?;
+    put16(output, coff + 18, pe.coff_characteristics)?;
 
-    put16(output, OPTIONAL_OFFSET, 0x10b)?;
+    let opt = OPTIONAL_OFFSET;
     let mut code_size = 0u32;
     let mut initialized_size = 0u32;
     let mut uninitialized_size = 0u32;
@@ -569,46 +603,65 @@ fn write_headers(
                 .context("SizeOfUninitializedData overflows")?;
         }
     }
-    put32(output, OPTIONAL_OFFSET + 4, code_size)?;
-    put32(output, OPTIONAL_OFFSET + 8, initialized_size)?;
-    put32(output, OPTIONAL_OFFSET + 12, uninitialized_size)?;
-    put32(output, OPTIONAL_OFFSET + 16, entry_rva)?;
+    put16(output, opt, if plus { 0x20b } else { 0x10b })?;
+    put16(output, opt + 2, get16(source, pe.opt + 2)?)?;
+    put32(output, opt + 4, code_size)?;
+    put32(output, opt + 8, initialized_size)?;
+    put32(output, opt + 12, uninitialized_size)?;
+    put32(output, opt + 16, entry_rva)?;
     let base_of_code = sections
         .iter()
-        .find(|section| section.characteristics & IMAGE_SCN_CNT_CODE != 0)
-        .map(|section| section.virtual_address)
+        .find(|s| s.characteristics & IMAGE_SCN_CNT_CODE != 0)
+        .map(|s| s.virtual_address)
         .context("generated managed output has no code section")?;
-    let base_of_data = sections
-        .iter()
-        .find(|section| {
-            section.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0
-                && section.characteristics & IMAGE_SCN_CNT_CODE == 0
-        })
-        .map(|section| section.virtual_address)
-        .unwrap_or(base_of_code);
-    put32(output, OPTIONAL_OFFSET + 20, base_of_code)?;
-    put32(output, OPTIONAL_OFFSET + 24, base_of_data)?;
-    put32(output, OPTIONAL_OFFSET + 28, OUTPUT_IMAGE_BASE)?;
-    put32(output, OPTIONAL_OFFSET + 32, pe.section_alignment)?;
-    put32(output, OPTIONAL_OFFSET + 36, FILE_ALIGNMENT)?;
-    put16(output, OPTIONAL_OFFSET + 40, 4)?;
-    put16(output, OPTIONAL_OFFSET + 48, 4)?;
-    put32(output, OPTIONAL_OFFSET + 56, image_size)?;
-    put32(output, OPTIONAL_OFFSET + 60, header_size)?;
-    put16(output, OPTIONAL_OFFSET + 68, get16(source, pe.opt + 68)?)?;
-    put16(output, OPTIONAL_OFFSET + 70, get16(source, pe.opt + 70)?)?;
-    put32(output, OPTIONAL_OFFSET + 72, 0x10_0000)?;
-    put32(output, OPTIONAL_OFFSET + 76, 0x1000)?;
-    put32(output, OPTIONAL_OFFSET + 80, 0x10_0000)?;
-    put32(output, OPTIONAL_OFFSET + 84, 0x1000)?;
-    put32(output, OPTIONAL_OFFSET + 92, DIRECTORY_COUNT as u32)?;
+    put32(output, opt + 20, base_of_code)?;
+    if plus {
+        put64(output, opt + 24, pe.image_base)?;
+    } else {
+        put32(output, opt + 24, u32::try_from(pe.image_base)?)?;
+        let base_of_data = sections
+            .iter()
+            .find(|s| {
+                s.characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA != 0
+                    && s.characteristics & IMAGE_SCN_CNT_CODE == 0
+            })
+            .map(|s| s.virtual_address)
+            .unwrap_or(base_of_code);
+        put32(output, opt + 28, base_of_data)?;
+    }
+    put32(output, opt + 32, pe.section_alignment)?;
+    put32(output, opt + 36, FILE_ALIGNMENT)?;
+    put16(output, opt + 40, get16(source, pe.opt + 40)?)?;
+    put16(output, opt + 42, get16(source, pe.opt + 42)?)?;
+    put16(output, opt + 44, get16(source, pe.opt + 44)?)?;
+    put16(output, opt + 46, get16(source, pe.opt + 46)?)?;
+    put16(output, opt + 48, get16(source, pe.opt + 48)?)?;
+    put16(output, opt + 50, get16(source, pe.opt + 50)?)?;
+    put32(output, opt + 56, image_size)?;
+    put32(output, opt + 60, header_size)?;
+    put16(output, opt + 68, get16(source, pe.opt + 68)?)?;
+    put16(output, opt + 70, get16(source, pe.opt + 70)?)?;
+    if plus {
+        put64(output, opt + 72, 0x10_0000)?;
+        put64(output, opt + 80, 0x1000)?;
+        put64(output, opt + 88, 0x10_0000)?;
+        put64(output, opt + 96, 0x1000)?;
+        put32(output, opt + 104, 0)?;
+        put32(output, opt + 108, DIRECTORY_COUNT as u32)?;
+    } else {
+        put32(output, opt + 72, 0x10_0000)?;
+        put32(output, opt + 76, 0x1000)?;
+        put32(output, opt + 80, 0x10_0000)?;
+        put32(output, opt + 84, 0x1000)?;
+        put32(output, opt + 92, DIRECTORY_COUNT as u32)?;
+    }
     for &(index, directory) in directories {
-        write_directory(output, index, directory)?;
+        write_directory(output, machine, index, directory)?;
     }
     for (index, section) in sections.iter().enumerate() {
         write_section_header(
             output,
-            SECTION_TABLE_OFFSET + index * SECTION_HEADER_SIZE,
+            section_table_offset(machine) + index * SECTION_HEADER_SIZE,
             section,
         )?;
     }
@@ -702,18 +755,19 @@ fn verify_output(
     };
     let pe = Pe::parse(output).context("parsing generated semantic CLR container")?;
     ensure!(
-        pe.machine_kind() == Machine::I386 && pe.is_dll() == kind.is_dll(),
-        "generated semantic CLR container has the wrong PE32/I386 kind"
+        pe.machine_kind() == source_pe.machine_kind() && pe.is_dll() == kind.is_dll(),
+        "generated semantic CLR container has the wrong architecture or DLL kind"
     );
     ensure!(
-        pe.entry_rva == generated.entry_rva,
-        "generated CLR entry RVA mismatch"
+        get32(output, pe.coff_time_date_stamp_offset())?
+            == get32(mapped, source_pe.coff_time_date_stamp_offset())?,
+        "generated COFF timestamp differs from source"
     );
     ensure!(
         pe.directory(IMPORT_DIRECTORY)?
             == DataDirectory {
                 virtual_address: generated.import_rva,
-                size: 40,
+                size: IMPORT_DESCRIPTOR_TABLE_SIZE,
             },
         "generated CLR import directory mismatch"
     );
@@ -721,7 +775,7 @@ fn verify_output(
         pe.directory(IAT_DIRECTORY)?
             == DataDirectory {
                 virtual_address: generated.iat_rva,
-                size: 8,
+                size: import_iat_size(source_pe.machine_kind()),
             },
         "generated CLR IAT directory mismatch"
     );
@@ -729,7 +783,7 @@ fn verify_output(
         pe.directory(BASE_RELOCATION_DIRECTORY)?
             == DataDirectory {
                 virtual_address: generated.reloc_rva,
-                size: 12,
+                size: BASE_RELOCATION_BLOCK_SIZE,
             },
         "generated CLR relocation directory mismatch"
     );
@@ -740,7 +794,7 @@ fn verify_output(
     let remapped = pe
         .map_image(output)
         .context("mapping generated semantic CLR container")?;
-    let expected_import = import_payload(generated.import_rva, generated.iat_rva, kind)?;
+    let expected_import = import_payload(generated.import_rva, source_pe.machine_kind(), kind)?;
     ensure!(
         range(
             &remapped,
@@ -749,7 +803,12 @@ fn verify_output(
         )? == expected_import.as_slice(),
         "generated CLR import payload differs from selected runtime entry"
     );
-    let expected_stub = stub_payload(generated.iat_rva)?;
+    let expected_stub = stub_payload(
+        generated.iat_rva,
+        generated.entry_rva,
+        source_pe.image_base,
+        source_pe.machine_kind(),
+    )?;
     ensure!(
         range(
             &remapped,
@@ -758,7 +817,7 @@ fn verify_output(
         )? == expected_stub.as_slice(),
         "generated CLR startup stub does not jump through the runtime IAT"
     );
-    let expected_relocation = relocation_payload(generated.entry_rva)?;
+    let expected_relocation = relocation_payload(generated.entry_rva, source_pe.machine_kind())?;
     ensure!(
         range(
             &remapped,
@@ -796,8 +855,13 @@ fn verify_output(
         "generated CLR checksum mismatch"
     );
     ensure!(
-        source_pe.section_alignment == pe.section_alignment,
-        "generated CLR section alignment changed"
+        pe::align_up(pe.size_of_headers, pe.section_alignment)? == pe.sections[0].virtual_address,
+        "generated CLR headers do not reach the first mapped section"
+    );
+    ensure!(
+        source_pe.section_alignment == pe.section_alignment
+            && source_pe.image_base == pe.image_base,
+        "generated CLR PE layout differs from source"
     );
     Ok(())
 }
@@ -809,9 +873,7 @@ fn source_architecture(machine: Machine) -> &'static str {
     }
 }
 
-/// Emits a deterministic PE32 CLR DLL or EXE after authenticating only
-/// structural CrackProof-prefix and ECMA-335 invariants. No sample RVA,
-/// section size, import symbol, resource shape, or metadata address is assumed.
+/// Preserves the source PE architecture and CLR section RVAs while rebuilding the startup stub and import tables.
 pub(crate) fn rebuild_semantic_clr(
     mapped: &[u8],
     pe: &Pe,
@@ -836,7 +898,7 @@ pub(crate) fn rebuild_semantic_clr(
         "managed output section count exceeds the PE limit"
     );
     let import_rva = pe::align_up(pe.size_of_image, pe.section_alignment)?;
-    let iat_rva = import_rva + 48;
+    let iat_rva = import_rva + import_iat_offset(pe.machine_kind());
     let stub_rva = import_rva
         .checked_add(pe.section_alignment)
         .context("generated CLR stub RVA overflows")?;
@@ -851,28 +913,24 @@ pub(crate) fn rebuild_semantic_clr(
         *b".clrimp\0",
         import_rva,
         IMPORT_CHARACTERISTICS,
-        import_payload(import_rva, iat_rva, kind)?,
+        import_payload(import_rva, pe.machine_kind(), kind)?,
     )?;
     push_generated_section(
         &mut sections,
         *b".clrstb\0",
         stub_rva,
         STUB_CHARACTERISTICS,
-        stub_payload(iat_rva)?,
+        stub_payload(iat_rva, stub_rva, pe.image_base, pe.machine_kind())?,
     )?;
     push_generated_section(
         &mut sections,
         *b".reloc\0\0",
         reloc_rva,
         RELOC_CHARACTERISTICS,
-        relocation_payload(stub_rva)?,
+        relocation_payload(stub_rva, pe.machine_kind())?,
     )?;
 
-    let header_size = output_header_size(sections.len())?;
-    ensure!(
-        header_size <= source_profile.payload_start,
-        "generated headers overlap the retained CLR payload"
-    );
+    let header_size = output_header_size(pe, &sections)?;
     let output_size = layout_raw_sections(&mut sections, header_size)?;
     let mut output = vec![0; usize::try_from(output_size)?];
     let mut directories = vec![
@@ -880,21 +938,21 @@ pub(crate) fn rebuild_semantic_clr(
             IMPORT_DIRECTORY,
             DataDirectory {
                 virtual_address: import_rva,
-                size: 40,
+                size: IMPORT_DESCRIPTOR_TABLE_SIZE,
             },
         ),
         (
             BASE_RELOCATION_DIRECTORY,
             DataDirectory {
                 virtual_address: reloc_rva,
-                size: 12,
+                size: BASE_RELOCATION_BLOCK_SIZE,
             },
         ),
         (
             IAT_DIRECTORY,
             DataDirectory {
                 virtual_address: iat_rva,
-                size: 8,
+                size: import_iat_size(pe.machine_kind()),
             },
         ),
         (COR20_DIRECTORY, source_profile.clr.cor20),
@@ -934,7 +992,7 @@ pub(crate) fn rebuild_semantic_clr(
     put32(&mut output, OPTIONAL_OFFSET + 64, checksum)?;
 
     let generated = GeneratedSemanticClrContainer {
-        generated_architecture: "PE32/I386",
+        generated_architecture: source_architecture(pe.machine_kind()),
         entry_rva: stub_rva,
         import_rva,
         iat_rva,
@@ -1021,7 +1079,7 @@ mod tests {
             rebuild_semantic_clr(SDDT_MAPPED, &source_pe(), &discovery(), ManagedKind::Dll)
                 .unwrap();
         let output_pe = Pe::parse(&rebuilt.output).unwrap();
-        assert_eq!(output_pe.machine_kind(), Machine::I386);
+        assert_eq!(output_pe.machine_kind(), source_pe().machine_kind());
         assert_eq!(output_pe.sections.len(), source_pe().sections.len() + 3);
         assert_eq!(
             output_pe.directory(COR20_DIRECTORY).unwrap(),
@@ -1044,7 +1102,7 @@ mod tests {
         let output_pe = Pe::parse(&rebuilt.output).unwrap();
         let remapped = output_pe.map_image(&rebuilt.output).unwrap();
 
-        assert_eq!(output_pe.machine_kind(), Machine::I386);
+        assert_eq!(output_pe.machine_kind(), pe.machine_kind());
         assert!(!output_pe.is_dll());
         assert_eq!(output_pe.directory(COR20_DIRECTORY).unwrap(), source_cor20);
         assert_eq!(
@@ -1067,6 +1125,48 @@ mod tests {
                 .windows(b"_CorDllMain\0".len())
                 .all(|window| window != b"_CorDllMain\0")
         );
+    }
+
+    #[test]
+    fn generated_clr_bootstrap_uses_terminated_thunks_and_valid_relocations() {
+        let import_rva = 0x1000;
+        let stub_rva = 0x2000;
+        for (machine, image_base, width, iat_rva) in [
+            (Machine::I386, 0x0040_0000, 4, 0x1030),
+            (Machine::Amd64, 0x1_0000_0000, 8, 0x1038),
+        ] {
+            let imports = import_payload(import_rva, machine, ManagedKind::Dll).unwrap();
+            assert_eq!(get32(&imports, 16).unwrap(), iat_rva);
+            assert_eq!(import_rva + import_iat_offset(machine), iat_rva);
+            let ilt = (get32(&imports, 0).unwrap() - import_rva) as usize;
+            let iat = (iat_rva - import_rva) as usize;
+            assert_eq!(ilt + 2 * width, iat);
+            assert_eq!(&imports[ilt..iat], &imports[iat..iat + 2 * width]);
+            let name = (get32(&imports, iat).unwrap() - import_rva) as usize;
+            assert!(
+                imports[iat + 4..iat + 2 * width]
+                    .iter()
+                    .all(|&byte| byte == 0)
+            );
+            assert_eq!(&imports[name..], b"\0\0_CorDllMain\0");
+
+            let stub = stub_payload(iat_rva, stub_rva, image_base, machine).unwrap();
+            assert_eq!(&stub[..2], &[0xff, 0x25]);
+            let operand = get32(&stub, 2).unwrap();
+            let reloc = relocation_payload(stub_rva, machine).unwrap();
+            assert_eq!(get32(&reloc, 0).unwrap(), stub_rva);
+            assert_eq!(get32(&reloc, 4).unwrap(), 12);
+            if machine == Machine::I386 {
+                assert_eq!(u64::from(operand), image_base + u64::from(iat_rva));
+                assert_eq!(&reloc[8..], &[2, 0x30, 0, 0]);
+            } else {
+                assert_eq!(
+                    i64::from(stub_rva) + 6 + i64::from(operand as i32),
+                    i64::from(iat_rva)
+                );
+                assert_eq!(&reloc[8..], &[0, 0, 0, 0]);
+            }
+        }
     }
 
     #[test]

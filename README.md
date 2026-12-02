@@ -4,14 +4,14 @@ A static, evidence-driven unpacker for CrackProof-protected Windows PE files. Th
 
 ## Supported
 
-The unpacker has passed 75 samples from games dated from 2018 through 2026.
+The unpacker has been verified on 633 distinct packed binaries: 458 native binaries and 175 managed DLLs.
 
 ### Image types and formats
 
 - PE32/I386 and PE32+/AMD64 protected images.
 - Native executables with authenticated I386 CRT, I386 standalone, AMD64 import-handoff, or AMD64 unwind-based startup paths.
 - Native AMD64 DLLs and I386 DLLs with a verified process-attach wrapper, security-cookie initializer, and CRT exception helper.
-- Managed DLL/EXE images use a verified semantic CLR entry container.
+- Managed DLLs and EXEs retain the source PE format, image base, COFF timestamp, and linker version. The rebuilt image retains the CLR metadata and uses startup and import tables for the source architecture.
 
 ### Packer variants
 

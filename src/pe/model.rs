@@ -221,6 +221,12 @@ impl Pe {
             .expect("PE COFF header was validated during parsing")
     }
 
+    pub(crate) fn coff_time_date_stamp_offset(&self) -> usize {
+        self.opt
+            .checked_sub(16)
+            .expect("PE COFF header was validated during parsing")
+    }
+
     /// Absolute offset of reserved IMAGE_OPTIONAL_HEADER.Win32VersionValue.
     pub(crate) fn win32_version_value_offset(&self) -> usize {
         self.optional_header_offset(52)

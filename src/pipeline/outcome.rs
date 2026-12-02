@@ -363,8 +363,6 @@ pub struct GeneratedSemanticClrContainer {
     pub metadata_rva: u32,
 }
 
-/// Authenticated attributes of the protected source map. This remains separate
-/// from the generated PE32 container it produces.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ManagedSemanticClrSource {
     pub source_architecture: &'static str,
