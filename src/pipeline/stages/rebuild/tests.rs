@@ -1317,6 +1317,22 @@ fn rsaz_record_geometry_and_import_are_not_sufficient_evidence() {
 }
 
 #[test]
+fn openssl_marker_accepts_every_3_0_patch_release() {
+    assert!(openssl::has_openssl_3_0_crypto_path(
+        b"openssl-3.0.8\\crypto\\err\\err_local.h"
+    ));
+    assert!(openssl::has_openssl_3_0_crypto_path(
+        b"openssl-3.0.18\\crypto\\err\\err_local.h"
+    ));
+    assert!(!openssl::has_openssl_3_0_crypto_path(
+        b"openssl-3.0.18\\crypto"
+    ));
+    assert!(!openssl::has_openssl_3_0_crypto_path(
+        b"openssl-3.1.0\\crypto\\err\\err_local.h"
+    ));
+}
+
+#[test]
 fn unwind_info_v2_validates_epilogues_and_spare_slots() {
     let mut pe = test_pe();
     pe.machine = Machine::Amd64;

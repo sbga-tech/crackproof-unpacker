@@ -4,7 +4,7 @@ A static, evidence-driven unpacker for CrackProof-protected Windows PE files. Th
 
 ## Supported
 
-The unpacker has been verified on 633 distinct packed binaries: 458 native binaries and 175 managed DLLs.
+The unpacker has been verified on 639 distinct packed binaries: 462 native binaries and 177 managed DLLs.
 
 ### Image types and formats
 
@@ -26,7 +26,7 @@ The unpacker fails closed when descriptors, decryption chains, startup semantics
 Reconstructed files are normalized for correctness and may not be byte-identical to a runtime image or another unpacker's output.
 If linker metadata describes a compact section layout that would omit nonzero mapped bytes, the unpacker tries the general PE layout and verifies that output instead.
 
-When an otherwise verified image retains the recognized OpenSSL 3.0.8 RSA exception handler in non-executable data, the unpacker preserves the image and reports `recovered_with_known_defect`. This is not a repaired executable. To avoid that RSA code path under normal OpenSSL dispatch, set `OPENSSL_ia32cap=:~0x200000` in the target process's launch environment. The unpacker does not change the environment or section permissions.
+When an otherwise verified image retains the recognized OpenSSL 3.0 RSA exception handler in non-executable data (OpenSSL's `rsaz-avx512.pl` emits this handler into `.data` in every 3.0 release), the unpacker preserves the image and reports `recovered_with_known_defect`. This is not a repaired executable. To avoid that RSA code path under normal OpenSSL dispatch, set `OPENSSL_ia32cap=:~0x200000` in the target process's launch environment. The unpacker does not change the environment or section permissions.
 
 ## Build
 

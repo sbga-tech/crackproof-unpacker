@@ -61,6 +61,23 @@ fn dword(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
+pub(super) fn has_openssl_3_0_crypto_path(bytes: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"openssl-3.0.";
+    const SUFFIX: &[u8] = b"\\crypto\\";
+    bytes
+        .windows(PREFIX.len())
+        .enumerate()
+        .filter(|(_, window)| *window == PREFIX)
+        .any(|(at, _)| {
+            let rest = &bytes[at + PREFIX.len()..];
+            let digits = rest
+                .iter()
+                .take_while(|&&byte| byte.is_ascii_digit())
+                .count();
+            digits > 0 && rest[digits..].starts_with(SUFFIX)
+        })
+}
+
 fn fingerprint(digest: &mut Sha256, bytes: &[u8], start: u32, disp: usize) -> Option<u32> {
     let relative = dword(bytes, disp) as i32;
     digest.update(&bytes[..disp]);
@@ -109,18 +126,13 @@ impl Group {
         if !is_unwind_import(imports, target) {
             return None;
         }
-        let marker = b"openssl-3.0.8\\crypto\\";
         let rdata = pe
             .sections
             .iter()
             .find(|s| s.name_bytes == *b".rdata\0\0")?
             .virtual_range()
             .ok()?;
-        if !mapped
-            .get(rdata.start as usize..rdata.end as usize)?
-            .windows(marker.len())
-            .any(|s| s == marker)
-        {
+        if !has_openssl_3_0_crypto_path(mapped.get(rdata.start as usize..rdata.end as usize)?) {
             return None;
         }
         Some(Self {
