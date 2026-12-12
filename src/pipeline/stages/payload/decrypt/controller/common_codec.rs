@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::pipeline::cancellation::CancellationToken;
+use crate::pipeline::stages::payload::nested::{
+    LfsrAlMapCandidate, crackproof_checksum, crc32_table,
+};
 use crate::util::bytes::{checked_u32_range, read_u32};
 
 use super::super::aes::Aes256CbcDecryptor;
-use super::codec_discovery::{self, Controls, Descriptors};
-use super::shared::{self, KonnInfo, StageDescriptor};
-
+use super::codec_discovery::{self, Controls, Descriptors, TerminalLayout};
+use super::shared::{self, AL_PROGRAM_WINDOW_LENGTH, KonnInfo, StageDescriptor};
 const STAGE2_KEY_BACK: u32 = 20;
 const STAGE3_ACCUMULATOR_BACK: u32 = 16;
 const CODEC_KEY_TABLE_FROM_HEAD: u32 = 88;
@@ -273,4 +275,251 @@ fn checkpoint(cancellation: Option<&CancellationToken>) -> Result<()> {
         cancellation.checkpoint()?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Stage3Literal {
+    Slot8,
+    ChecksumTail,
+}
+
+pub(super) struct LaterStagesInput<'a> {
+    pub(super) header_checksum: u32,
+    pub(super) stage1_rva: u32,
+    pub(super) stage3_checksum_rva: u32,
+    pub(super) checksum_pairs_rva: u32,
+    pub(super) stage_descriptors: [u32; 4],
+    pub(super) stage3_iterations: u32,
+    pub(super) stage3_literal: Stage3Literal,
+    pub(super) require_in_place: bool,
+    pub(super) layer_aes: &'a Aes256CbcDecryptor,
+    pub(super) layer_decoder_table: &'a [u8],
+}
+
+pub(super) struct LaterStages {
+    pub(super) stage3: StageDescriptor,
+    pub(super) stage3b: StageDescriptor,
+    pub(super) stage4: StageDescriptor,
+    pub(super) stage5: StageDescriptor,
+    pub(super) layer_program: LfsrAlMapCandidate,
+    pub(super) file_program: LfsrAlMapCandidate,
+    pub(super) terminal: TerminalLayout,
+}
+
+fn read_later_stage(
+    image: &[u8],
+    descriptor_rva: u32,
+    require_in_place: bool,
+    label: &str,
+) -> Result<StageDescriptor> {
+    let stage = shared::read_stage_descriptor(image, descriptor_rva as usize)?;
+    ensure!(
+        stage.source_length != 0 && stage.destination_length != 0,
+        "{label} is not a populated controller stage"
+    );
+    if require_in_place {
+        ensure!(
+            stage.source == stage.destination && stage.source_length < stage.destination_length,
+            "{label} compressed in-place shape is invalid"
+        );
+    }
+    checked_u32_range(image.len(), stage.source, stage.source_length, label)?;
+    checked_u32_range(
+        image.len(),
+        stage.destination,
+        stage.destination_length,
+        label,
+    )?;
+    Ok(stage)
+}
+
+fn stage_program(
+    image: &[u8],
+    stage: StageDescriptor,
+    relative: u32,
+    label: &str,
+) -> Result<LfsrAlMapCandidate> {
+    ensure!(
+        relative < stage.destination_length,
+        "{label} lies outside its rooted stage"
+    );
+    let program_rva = stage
+        .destination
+        .checked_add(relative)
+        .with_context(|| format!("{label} RVA overflows"))?;
+    let window = (stage.destination_length - relative).min(AL_PROGRAM_WINDOW_LENGTH);
+    shared::exact_lfsr_al_map(image, program_rva, window, label)
+}
+
+pub(super) fn replay_later_stages(
+    image: &mut [u8],
+    input: LaterStagesInput<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<LaterStages> {
+    let LaterStagesInput {
+        header_checksum,
+        stage1_rva,
+        stage3_checksum_rva,
+        checksum_pairs_rva,
+        stage_descriptors: [s3_rva, s3b_rva, s4_rva, s5_rva],
+        stage3_iterations,
+        stage3_literal,
+        require_in_place,
+        layer_aes,
+        layer_decoder_table,
+    } = input;
+    let table = crc32_table();
+    let stage3 = read_later_stage(image, s3_rva, require_in_place, "controller stage three")?;
+    let checksum2 = shared::checksum_descriptor(image, stage3_checksum_rva as usize, &table)?;
+    let stage3_accum = shared::advance_key(
+        stage3_seed(image, stage1_rva, checksum_pairs_rva)?,
+        stage3_iterations,
+    );
+    shared::decrypt_stage(
+        image,
+        s3_rva as usize,
+        header_checksum ^ checksum2 ^ stage3_accum,
+        layer_aes,
+        layer_decoder_table,
+        None,
+        cancellation,
+    )
+    .context("replaying controller stage three")?;
+
+    let checksum3_rva = checksum_pairs_rva
+        .checked_add(24)
+        .context("stage-three-b checksum pair overflows")?;
+    let (checksum3, stage3_key_literal) = match stage3_literal {
+        Stage3Literal::Slot8 => {
+            let s3_range = checked_u32_range(
+                image.len(),
+                stage3.destination,
+                stage3.destination_length,
+                "controller stage three",
+            )?;
+            let rel = codec_discovery::stage_slot(
+                &image[s3_range],
+                0x8,
+                "controller stage-three literal",
+            )?;
+            let lit_rva = stage3
+                .destination
+                .checked_add(rel)
+                .context("controller stage-three literal RVA overflows")?;
+            let lit = read_u32(image, lit_rva as usize)?;
+            ensure!(lit != 0, "controller stage-three literal is zero");
+            (
+                shared::checksum_descriptor(image, checksum3_rva as usize, &table)?,
+                lit,
+            )
+        }
+        Stage3Literal::ChecksumTail => {
+            let crc_desc = shared::read_stage_descriptor(image, checksum3_rva as usize)?;
+            let crc_range = checked_u32_range(
+                image.len(),
+                crc_desc.source,
+                crc_desc.source_length,
+                "controller stage-three CRC input",
+            )?;
+            ensure!(
+                crc_range.len() >= 4,
+                "controller stage-three CRC input is shorter than its trailing key"
+            );
+            let crc = crackproof_checksum(&image[crc_range.clone()], &table);
+            let trailing = read_u32(image, crc_range.end - 4)?;
+            (crc, trailing)
+        }
+    };
+
+    let stage3b = read_later_stage(image, s3b_rva, require_in_place, "controller stage three-b")?;
+    shared::decrypt_stage(
+        image,
+        s3b_rva as usize,
+        header_checksum ^ checksum3 ^ stage3_key_literal,
+        layer_aes,
+        layer_decoder_table,
+        None,
+        cancellation,
+    )
+    .context("replaying controller stage three-b")?;
+    let s3b_range = checked_u32_range(
+        image.len(),
+        stage3b.destination,
+        stage3b.destination_length,
+        "controller stage three-b",
+    )?;
+    let s3b_rel =
+        codec_discovery::stage_slot(&image[s3b_range], 0x20, "controller stage-three-b literal")?;
+    let s3b_lit_rva = stage3b
+        .destination
+        .checked_add(s3b_rel)
+        .context("controller stage-three-b literal RVA overflows")?;
+    let stage3b_literal = !read_u32(image, s3b_lit_rva as usize)?;
+
+    let stage4 = read_later_stage(image, s4_rva, require_in_place, "controller stage four")?;
+    let checksum4_rva = checksum_pairs_rva
+        .checked_add(16)
+        .context("stage-four checksum pair overflows")?;
+    let checksum4 = shared::checksum_descriptor(image, checksum4_rva as usize, &table)?;
+    shared::decrypt_stage(
+        image,
+        s4_rva as usize,
+        header_checksum ^ checksum4 ^ stage3b_literal,
+        layer_aes,
+        layer_decoder_table,
+        None,
+        cancellation,
+    )
+    .context("replaying controller byte-map stage")?;
+    let s4_range = checked_u32_range(
+        image.len(),
+        stage4.destination,
+        stage4.destination_length,
+        "controller byte-map stage",
+    )?;
+    let map_layout = codec_discovery::map_layer(&image[s4_range])?;
+    let layer_program = stage_program(image, stage4, map_layout.program, "layer byte-map program")?;
+    let stage5_seed_rva = stage4
+        .destination
+        .checked_add(map_layout.seed)
+        .context("stage-five seed RVA overflows")?;
+    let stage5_accum = shared::advance_key(read_u32(image, stage5_seed_rva as usize)?, 3);
+
+    let stage5 = read_later_stage(image, s5_rva, require_in_place, "controller terminal stage")?;
+    let checksum5_rva = checksum_pairs_rva
+        .checked_add(8)
+        .context("stage-five checksum pair overflows")?;
+    let checksum5 = shared::checksum_descriptor(image, checksum5_rva as usize, &table)?;
+    shared::decrypt_stage(
+        image,
+        s5_rva as usize,
+        header_checksum ^ checksum4 ^ checksum5 ^ stage5_accum,
+        layer_aes,
+        layer_decoder_table,
+        Some(layer_program.map.as_ref()),
+        cancellation,
+    )
+    .context("replaying controller terminal stage")?;
+    let s5_range = checked_u32_range(
+        image.len(),
+        stage5.destination,
+        stage5.destination_length,
+        "controller terminal stage",
+    )?;
+    let terminal = codec_discovery::terminal_layout(&image[s5_range])?;
+    let file_program = stage_program(
+        image,
+        stage5,
+        terminal.file_program,
+        "terminal file byte-map program",
+    )?;
+    Ok(LaterStages {
+        stage3,
+        stage3b,
+        stage4,
+        stage5,
+        layer_program,
+        file_program,
+        terminal,
+    })
 }

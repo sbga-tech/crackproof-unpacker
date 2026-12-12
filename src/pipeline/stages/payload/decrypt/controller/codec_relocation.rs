@@ -2,14 +2,11 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::super::aes::Aes256CbcDecryptor;
 use crate::pipeline::cancellation::CancellationToken;
 use crate::pipeline::outcome::{
     DecryptionDetails, SelectedCodecRelocationController, SelectedController,
 };
-use crate::pipeline::stages::payload::nested::{
-    LfsrAlMapCandidate, MAX_AL_PROGRAM_BYTES, crackproof_checksum, crc32_table,
-};
+use crate::pipeline::stages::payload::nested::{LfsrAlMapCandidate, crc32_table};
 use crate::util::bytes::{checked_u32_range as checked_range, read_u32, write_u32};
 
 use super::super::replay::{
@@ -24,7 +21,11 @@ use super::super::{
 use super::shared::{
     self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
 };
-use super::{ControllerFinalizer, ControllerProposal, codec_discovery, common_codec, root_header};
+use super::{
+    ControllerFinalizer, ControllerProposal,
+    common_codec::{self, LaterStages, LaterStagesInput, Stage3Literal},
+    root_header,
+};
 
 const ROOT_CONTROL_RELATIVE: u32 = 0x15d8;
 const CONTROLLER_METADATA_RELATIVE: u32 = 16;
@@ -79,35 +80,6 @@ pub(super) struct ExactPostStage5Replay {
     pub(super) payload_list_rva: u32,
     pub(super) candidate: PayloadPlanCandidate,
     pub(super) finalizer: PostStage5Finalizer,
-}
-
-/// Rooted state required by the standard terminal sequence after a family has
-/// decrypted its byte-map layer.
-pub(super) struct StandardPostMapLayerInput<'a> {
-    pub(super) checksum4_descriptor_rva: u32,
-    pub(super) final_descriptor_rva: u32,
-    pub(super) map_layer_rva: u32,
-    pub(super) map_layer_seed_relative: u32,
-    pub(super) metadata_controller_rva: u32,
-    pub(super) header_checksum: u32,
-    pub(super) checksum3: u32,
-    pub(super) layer_aes: &'a Aes256CbcDecryptor,
-    pub(super) layer_decoder_table: &'a [u8],
-    pub(super) file_raw_aes_key: [u8; 32],
-    pub(super) file_decoder_rva: u32,
-    pub(super) file_decoder_table: Vec<u8>,
-    pub(super) layer_program: LfsrAlMapCandidate,
-}
-
-/// Exact rooted output of the standard terminal sequence.
-pub(super) struct StandardPostMapLayerReplay {
-    pub(super) block_table: PayloadBlockTable,
-    pub(super) candidate: PayloadPlanCandidate,
-    pub(super) terminal: PostStage5Finalizer,
-    pub(super) metadata: HeaderMetadata,
-    pub(super) layer_program: LfsrAlMapCandidate,
-    pub(super) final_controller_rva: u32,
-    pub(super) payload_list_rva: u32,
 }
 
 pub(crate) struct Finalizer {
@@ -221,32 +193,6 @@ fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
 fn rva_offset(base: u32, relative: u32, label: &str) -> Result<usize> {
     usize::try_from(add_rva(base, relative, label)?)
         .with_context(|| format!("{label} RVA does not fit host address space"))
-}
-
-fn exact_descriptor_stage_program(
-    image: &[u8],
-    stage: StageDescriptor,
-    producer_rva: u32,
-    program_relative: u32,
-    label: &str,
-) -> Result<LfsrAlMapCandidate> {
-    let program_rva = add_rva(producer_rva, program_relative, label)?;
-    let program_offset = usize::try_from(program_rva)
-        .with_context(|| format!("{label} RVA does not fit host address space"))?;
-    let stage_output = checked_range(
-        image.len(),
-        stage.destination,
-        stage.destination_length,
-        "descriptor producer stage output",
-    )?;
-    ensure!(
-        stage_output.contains(&program_offset),
-        "{label} lies outside its rooted producer stage output"
-    );
-    let window = stage_output.end - program_offset;
-    let window = u32::try_from(window.min(MAX_AL_PROGRAM_BYTES))
-        .expect("bounded LFSR AL program window fits u32");
-    shared::exact_lfsr_al_map(image, program_rva, window, label)
 }
 
 fn descriptor_at(image: &[u8], base: u32, relative: u32, label: &str) -> Result<StageDescriptor> {
@@ -559,153 +505,6 @@ fn replay_exact_post_stage5_with_metadata_records(
     })
 }
 
-struct RootedStandardFinalControllerInput<'a> {
-    checksum4_descriptor_rva: u32,
-    final_descriptor_rva: u32,
-    header_checksum: u32,
-    prior_checksum: u32,
-    map_key: u32,
-    layer_aes: &'a Aes256CbcDecryptor,
-    layer_decoder_table: &'a [u8],
-    layer_program: &'a LfsrAlMapCandidate,
-}
-
-fn decrypt_rooted_standard_final_controller(
-    image: &mut [u8],
-    input: RootedStandardFinalControllerInput<'_>,
-    cancellation: Option<&CancellationToken>,
-) -> Result<(u32, StageDescriptor)> {
-    let RootedStandardFinalControllerInput {
-        checksum4_descriptor_rva,
-        final_descriptor_rva,
-        header_checksum,
-        prior_checksum,
-        map_key,
-        layer_aes,
-        layer_decoder_table,
-        layer_program,
-    } = input;
-    let table = crc32_table();
-    let checksum4 = shared::checksum_descriptor(image, checksum4_descriptor_rva as usize, &table)?;
-    let final_descriptor = final_descriptor_rva as usize;
-    let final_controller_rva = read_u32(image, final_descriptor)?;
-    let final_stage = shared::read_stage_descriptor(image, final_descriptor)?;
-    let final_stage_end = final_stage
-        .destination
-        .checked_add(final_stage.destination_length)
-        .context("final controller output range overflows")?;
-    checked_range(
-        image.len(),
-        final_stage.destination,
-        final_stage.destination_length,
-        "final controller output",
-    )?;
-    ensure!(
-        final_controller_rva >= final_stage.destination && final_controller_rva < final_stage_end,
-        "final controller pointer is outside its rooted output"
-    );
-    shared::decrypt_stage(
-        image,
-        final_descriptor,
-        map_key ^ header_checksum ^ prior_checksum ^ checksum4,
-        layer_aes,
-        layer_decoder_table,
-        Some(layer_program.map.as_ref()),
-        cancellation,
-    )
-    .context("decrypting rooted standard final controller")?;
-    Ok((final_controller_rva, final_stage))
-}
-
-/// Replays the exact shared terminal sequence after a family-specific byte-map
-/// layer has been materialized from rooted controller state.
-pub(super) fn replay_standard_post_map_layer(
-    image: &mut [u8],
-    source: &BoundPayloadSource<'_>,
-    input: StandardPostMapLayerInput<'_>,
-    cancellation: Option<&CancellationToken>,
-) -> Result<StandardPostMapLayerReplay> {
-    let layer_program = input.layer_program.clone();
-    let map_key = shared::advance_key(
-        read_u32(
-            image,
-            rva_offset(
-                input.map_layer_rva,
-                input.map_layer_seed_relative,
-                "final controller key",
-            )?,
-        )?,
-        3,
-    );
-    let (final_controller_rva, final_stage) = decrypt_rooted_standard_final_controller(
-        image,
-        RootedStandardFinalControllerInput {
-            checksum4_descriptor_rva: input.checksum4_descriptor_rva,
-            final_descriptor_rva: input.final_descriptor_rva,
-            header_checksum: input.header_checksum,
-            prior_checksum: input.checksum3,
-            map_key,
-            layer_aes: input.layer_aes,
-            layer_decoder_table: input.layer_decoder_table,
-            layer_program: &layer_program,
-        },
-        cancellation,
-    )?;
-    let final_range = checked_range(
-        image.len(),
-        final_stage.destination,
-        final_stage.destination_length,
-        "final controller stage",
-    )?;
-    let terminal_layout = codec_discovery::terminal_layout(&image[final_range])?;
-    let file_program = exact_descriptor_stage_program(
-        image,
-        final_stage,
-        final_controller_rva,
-        terminal_layout.file_program,
-        "ordinary descriptor file byte-map program",
-    )?;
-    let metadata_list_pointer_slot_rva = add_rva(
-        final_controller_rva,
-        terminal_layout.metadata_list,
-        "controller metadata-list pointer",
-    )?;
-    let payload_list_pointer_slot_rva = add_rva(
-        final_controller_rva,
-        terminal_layout.payload_list,
-        "payload-list pointer",
-    )?;
-    let ExactPostStage5Replay {
-        block_table,
-        payload_list_rva,
-        candidate,
-        finalizer: terminal,
-    } = replay_exact_post_stage5(
-        image,
-        source,
-        ExactPostStage5Input {
-            metadata_list_pointer_slot_rva,
-            payload_list_pointer_slot_rva,
-            file_program,
-            file_raw_aes_key: input.file_raw_aes_key,
-            file_decoder_rva: input.file_decoder_rva,
-            file_decoder_table: input.file_decoder_table,
-        },
-        cancellation,
-    )?;
-    let metadata = controller_metadata(image, input.metadata_controller_rva, cancellation)?;
-    prefill_managed_section(image, source)?;
-    Ok(StandardPostMapLayerReplay {
-        block_table,
-        candidate,
-        terminal,
-        metadata,
-        layer_program,
-        final_controller_rva,
-        payload_list_rva,
-    })
-}
-
 /// Applies authenticated terminal output with standard teardown/header restoration.
 pub(super) fn finalize_post_stage5(
     source: &BoundPayloadSource<'_>,
@@ -893,7 +692,6 @@ pub(super) fn recover(
         header_checksum,
         primary_key,
     } = probe;
-    let table = crc32_table();
     let root_rva = add_rva(anchor, ROOT_CONTROL_RELATIVE, "root control")?;
     let primary_descriptor = rva_offset(
         root_rva,
@@ -934,130 +732,68 @@ pub(super) fn recover(
     )?;
     let codec = stage2.source;
 
-    let layer_checksum = checksum_at(
-        &image,
-        root_rva,
-        root_header::SECONDARY_CHECKSUM,
-        &table,
-        "first layer checksum",
-    )?;
-    let table_key = shared::advance_key(
-        common_codec::stage3_seed(&image, primary, checksum_pairs_rva)?,
-        4,
-    );
-    shared::decrypt_stage(
-        &mut image,
-        layer1_descriptor as usize,
-        table_key ^ layer_checksum ^ header_checksum,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("decrypting DLL first layer")?;
-
-    let crc_descriptor = shared::read_stage_descriptor(
-        &image,
-        add_rva(checksum_pairs_rva, 24, "CRC descriptor")? as usize,
-    )?;
-    let crc_range = checked_range(
-        image.len(),
-        crc_descriptor.source,
-        crc_descriptor.source_length,
-        "DLL CRC input",
-    )?;
-    ensure!(
-        crc_range.len() >= 4,
-        "DLL CRC input is shorter than its trailing key"
-    );
-    let crc = crackproof_checksum(&image[crc_range.clone()], &table);
-    let trailing = read_u32(&image, crc_range.end - 4)?;
-    let layer2 = read_u32(&image, layer2_descriptor as usize)?;
-    shared::decrypt_stage(
-        &mut image,
-        layer2_descriptor as usize,
-        crc ^ header_checksum ^ trailing,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("decrypting DLL second layer")?;
-
-    let checksum3 = shared::checksum_descriptor(
-        &image,
-        add_rva(checksum_pairs_rva, 16, "third layer checksum")? as usize,
-        &table,
-    )?;
-    let layer2_stage = shared::read_stage_descriptor(&image, layer2_descriptor as usize)?;
-    let layer2_range = checked_range(
-        image.len(),
-        layer2_stage.destination,
-        layer2_stage.destination_length,
-        "DLL second layer",
-    )?;
-    let layer3_literal_relative =
-        codec_discovery::stage_slot(&image[layer2_range], 0x20, "third layer key literal")?;
-    let layer3_literal = !read_u32(
-        &image,
-        rva_offset(layer2, layer3_literal_relative, "third layer key literal")?,
-    )?;
-    let layer3_descriptor = layer3_descriptor as usize;
-    let layer3 = shared::read_stage_descriptor(&image, layer3_descriptor)?;
-    shared::decrypt_stage(
-        &mut image,
-        layer3_descriptor,
-        layer3_literal ^ header_checksum ^ checksum3,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("decrypting DLL byte-map layer")?;
-    let map_layer = read_u32(&image, layer3_descriptor)?;
-    let layer3_range = checked_range(
-        image.len(),
-        layer3.destination,
-        layer3.destination_length,
-        "DLL byte-map layer",
-    )?;
-    let map_layout = codec_discovery::map_layer(&image[layer3_range])?;
-    let layer_program = exact_descriptor_stage_program(
-        &image,
-        layer3,
-        map_layer,
-        map_layout.program,
-        "ordinary descriptor layer byte-map program",
-    )?;
-    let StandardPostMapLayerReplay {
-        block_table,
-        candidate,
-        terminal,
-        metadata,
+    let LaterStages {
+        stage4: layer3,
+        stage5: final_stage,
         layer_program,
-        final_controller_rva: final_controller,
-        payload_list_rva,
-    } = replay_standard_post_map_layer(
+        file_program,
+        terminal: terminal_layout,
+        ..
+    } = common_codec::replay_later_stages(
         &mut image,
-        source,
-        StandardPostMapLayerInput {
-            checksum4_descriptor_rva: add_rva(checksum_pairs_rva, 8, "final controller checksum")?,
-            final_descriptor_rva,
-            map_layer_rva: map_layer,
-            map_layer_seed_relative: map_layout.seed,
-            metadata_controller_rva: info[3],
-            layer_program,
+        LaterStagesInput {
             header_checksum,
-            checksum3,
+            stage1_rva: primary,
+            stage3_checksum_rva: add_rva(
+                root_rva,
+                root_header::SECONDARY_CHECKSUM,
+                "first layer checksum",
+            )?,
+            checksum_pairs_rva,
+            stage_descriptors: [
+                layer1_descriptor,
+                layer2_descriptor,
+                layer3_descriptor,
+                final_descriptor_rva,
+            ],
+            stage3_iterations: 4,
+            stage3_literal: Stage3Literal::ChecksumTail,
+            require_in_place: false,
             layer_aes: &layer_aes,
             layer_decoder_table: &layer_decoder_table,
+        },
+        cancellation,
+    )?;
+    let map_layer = layer3.destination;
+    let final_controller = final_stage.destination;
+    let ExactPostStage5Replay {
+        block_table,
+        payload_list_rva,
+        candidate,
+        finalizer: terminal,
+    } = replay_exact_post_stage5(
+        &mut image,
+        source,
+        ExactPostStage5Input {
+            metadata_list_pointer_slot_rva: add_rva(
+                final_controller,
+                terminal_layout.metadata_list,
+                "controller metadata-list pointer",
+            )?,
+            payload_list_pointer_slot_rva: add_rva(
+                final_controller,
+                terminal_layout.payload_list,
+                "payload-list pointer",
+            )?,
+            file_program,
             file_raw_aes_key,
             file_decoder_rva: key_rvas[0],
             file_decoder_table,
         },
         cancellation,
-    )
-    .context("replaying ordinary descriptor terminal")?;
+    )?;
+    let metadata = controller_metadata(&mut image, info[3], cancellation)?;
+    prefill_managed_section(&mut image, source)?;
 
     let base_image = if managed_com_descriptor(source).is_some() {
         image

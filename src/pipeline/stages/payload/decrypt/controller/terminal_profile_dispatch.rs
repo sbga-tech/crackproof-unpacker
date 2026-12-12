@@ -16,12 +16,11 @@ use super::codec_relocation::{
     finalize_post_stage5, finalize_post_stage5_as_authenticated_image, managed_com_descriptor,
     prefill_managed_section, replay_exact_post_stage5_after_transient_metadata,
 };
-use super::common_codec::{self, Family};
+use super::common_codec::{self, Family, LaterStages, LaterStagesInput, Stage3Literal};
+use super::root_header;
 use super::shared::{
-    self, AL_PROGRAM_WINDOW_LENGTH, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES,
-    STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
 };
-use super::{codec_discovery, root_header};
 
 const ROOT_LAYOUT_EXTRA: u32 = 8;
 const SELECTOR_RECORDS_FROM_STAGE2_DESCRIPTOR: u32 = 0x18;
@@ -108,44 +107,12 @@ fn range(image: &[u8], start: u32, length: u32, label: &str) -> Result<std::ops:
     checked_range(image.len(), start, length, label)
 }
 
-fn exact_program_from_stage(
-    image: &[u8],
-    stage: StageDescriptor,
-    relative: u32,
-    label: &str,
-) -> Result<LfsrAlMapCandidate> {
-    let stage_range = range(image, stage.destination, stage.destination_length, label)?;
-    let program_rva = add_rva(stage.destination, relative, label)?;
-    let program = range(image, program_rva, AL_PROGRAM_WINDOW_LENGTH, label)?;
-    ensure!(
-        program.start >= stage_range.start && program.end <= stage_range.end,
-        "{label} lies outside its rooted stage"
-    );
-    shared::exact_lfsr_al_map(image, program_rva, AL_PROGRAM_WINDOW_LENGTH, label)
-}
-
 fn checksum_descriptor(image: &[u8], at: u32, table: &[u32; 256], label: &str) -> Result<u32> {
     shared::checksum_descriptor(image, rva_offset(at, label)?, table)
 }
 
 fn root_slot(root: u32, relative: u32, label: &str) -> Result<u32> {
     add_rva(root, relative, label)
-}
-
-fn header_record_count(image: &[u8], root: u32) -> Result<u32> {
-    match read_u32(
-        image,
-        rva_offset(
-            root_slot(root, 4, "PE64 EXE terminal-profile-dispatch root")?,
-            "PE64 EXE terminal-profile-dispatch root",
-        )?,
-    )? {
-        0x28 => Ok(4),
-        0x50 => Ok(5),
-        marker => {
-            bail!("PE64 EXE terminal-profile-dispatch root layout marker {marker:#x} is invalid")
-        }
-    }
 }
 
 fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<()> {
@@ -500,9 +467,8 @@ pub(super) fn probe(
         root_header::HEADER_LIST + ROOT_LAYOUT_EXTRA,
         "root checksum list",
     )?;
-    let count = header_record_count(&controller_image, root_rva)? as usize;
     let header_checksum =
-        root_header::checksum(&controller_image, list, Some(count), &table, cancellation)?;
+        root_header::checksum(&controller_image, list, None, &table, cancellation)?;
     let primary_checksum = checksum_descriptor(
         &controller_image,
         root_slot(
@@ -551,7 +517,6 @@ pub(super) fn recover(
         primary_checksum,
         primary_literal,
     } = probe;
-    let table = crc32_table();
 
     let stage1_descriptor_rva = root_slot(
         root_rva,
@@ -603,22 +568,6 @@ pub(super) fn recover(
         cancellation,
     )?;
 
-    let stage3_before = descriptor(
-        &controller_image,
-        stage3_descriptor_rva,
-        "PE64 EXE terminal-profile-dispatch stage-three descriptor",
-    )?;
-    validate_in_place_stage(&controller_image, stage3_before, "stage three")?;
-    let checksum2 = checksum_descriptor(
-        &controller_image,
-        root_slot(
-            root_rva,
-            root_header::SECONDARY_CHECKSUM + ROOT_LAYOUT_EXTRA,
-            "PE64 EXE terminal-profile-dispatch stage-three checksum",
-        )?,
-        &table,
-        "PE64 EXE terminal-profile-dispatch stage-three checksum",
-    )?;
     let selector_records = add_rva(
         stage2_descriptor_rva,
         SELECTOR_RECORDS_FROM_STAGE2_DESCRIPTOR,
@@ -644,193 +593,42 @@ pub(super) fn recover(
         active_selector_records >= 3,
         "PE64 EXE terminal-profile-dispatch selector has fewer than three active records"
     );
-    let accumulator = shared::advance_key(
-        common_codec::stage3_seed(&controller_image, stage1_rva, checksum_pairs)?,
-        active_selector_records,
-    );
-    shared::decrypt_stage(
+    let LaterStages {
+        stage3: stage3_before,
+        stage3b: stage3b_before,
+        stage4: stage4_before,
+        stage5: stage5_before,
+        layer_program,
+        file_program,
+        terminal: terminal_layout,
+    } = common_codec::replay_later_stages(
         &mut controller_image,
-        rva_offset(
-            stage3_descriptor_rva,
-            "PE64 EXE terminal-profile-dispatch stage-three descriptor",
-        )?,
-        header_checksum ^ checksum2 ^ accumulator,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("decrypting terminal-profile-dispatch stage three")?;
-    let stage3_range = range(
-        &controller_image,
-        stage3_before.destination,
-        stage3_before.destination_length,
-        "PE64 EXE terminal-profile-dispatch stage three",
-    )?;
-    let stage3_literal_relative = codec_discovery::stage_slot(
-        &controller_image[stage3_range],
-        0x8,
-        "PE64 EXE terminal-profile-dispatch stage-three literal",
-    )?;
-    let stage3_literal_at = add_rva(
-        stage3_before.destination,
-        stage3_literal_relative,
-        "PE64 EXE terminal-profile-dispatch stage-three literal",
-    )?;
-    let stage3_literal = read_u32(
-        &controller_image,
-        rva_offset(
-            stage3_literal_at,
-            "PE64 EXE terminal-profile-dispatch stage-three literal",
-        )?,
-    )?;
-
-    let stage3b_before = descriptor(
-        &controller_image,
-        stage3b_descriptor_rva,
-        "PE64 EXE terminal-profile-dispatch stage-three-b descriptor",
-    )?;
-    validate_in_place_stage(&controller_image, stage3b_before, "stage three-b")?;
-    let checksum3 = checksum_descriptor(
-        &controller_image,
-        add_rva(
-            checksum_pairs,
-            24,
-            "PE64 EXE terminal-profile-dispatch stage-three-b checksum",
-        )?,
-        &table,
-        "PE64 EXE terminal-profile-dispatch stage-three-b checksum",
-    )?;
-    shared::decrypt_stage(
-        &mut controller_image,
-        rva_offset(
-            stage3b_descriptor_rva,
-            "PE64 EXE terminal-profile-dispatch stage-three-b descriptor",
-        )?,
-        header_checksum ^ checksum3 ^ stage3_literal,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("decrypting terminal-profile-dispatch stage three-b")?;
-    let stage3b_range = range(
-        &controller_image,
-        stage3b_before.destination,
-        stage3b_before.destination_length,
-        "PE64 EXE terminal-profile-dispatch stage three-b",
-    )?;
-    let stage3b_literal_relative = codec_discovery::stage_slot(
-        &controller_image[stage3b_range],
-        0x20,
-        "PE64 EXE terminal-profile-dispatch stage-three-b literal",
-    )?;
-    let stage3b_literal_at = add_rva(
-        stage3b_before.destination,
-        stage3b_literal_relative,
-        "PE64 EXE terminal-profile-dispatch stage-three-b literal",
-    )?;
-    let stage3b_literal = !read_u32(
-        &controller_image,
-        rva_offset(
-            stage3b_literal_at,
-            "PE64 EXE terminal-profile-dispatch stage-three-b literal",
-        )?,
-    )?;
-
-    let stage4_before = descriptor(
-        &controller_image,
-        stage4_descriptor_rva,
-        "PE64 EXE terminal-profile-dispatch stage-four descriptor",
-    )?;
-    validate_in_place_stage(&controller_image, stage4_before, "stage four")?;
-    let checksum4 = checksum_descriptor(
-        &controller_image,
-        add_rva(
-            checksum_pairs,
-            16,
-            "PE64 EXE terminal-profile-dispatch stage-four checksum",
-        )?,
-        &table,
-        "PE64 EXE terminal-profile-dispatch stage-four checksum",
-    )?;
-    shared::decrypt_stage(
-        &mut controller_image,
-        rva_offset(
-            stage4_descriptor_rva,
-            "PE64 EXE terminal-profile-dispatch stage-four descriptor",
-        )?,
-        header_checksum ^ checksum4 ^ stage3b_literal,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("decrypting terminal-profile-dispatch stage four")?;
-    let map_layer_rva = stage4_before.destination;
-    let stage5_before = descriptor(
-        &controller_image,
-        stage5_descriptor_rva,
-        "PE64 EXE terminal-profile-dispatch stage-five descriptor",
-    )?;
-    validate_in_place_stage(&controller_image, stage5_before, "stage five")?;
-    let profile = profile(stage5_before);
-    let stage4_range = range(
-        &controller_image,
-        stage4_before.destination,
-        stage4_before.destination_length,
-        "PE64 EXE terminal-profile-dispatch stage four",
-    )?;
-    let map_layer = codec_discovery::map_layer(&controller_image[stage4_range])?;
-    let layer_program = exact_program_from_stage(
-        &controller_image,
-        stage4_before,
-        map_layer.program,
-        "PE64 EXE terminal-profile-dispatch layer byte-program",
-    )?;
-    let checksum5 = checksum_descriptor(
-        &controller_image,
-        add_rva(
-            checksum_pairs,
-            8,
-            "PE64 EXE terminal-profile-dispatch stage-five checksum",
-        )?,
-        &table,
-        "PE64 EXE terminal-profile-dispatch stage-five checksum",
-    )?;
-    let stage5_seed = read_u32(
-        &controller_image,
-        rva_offset(
-            add_rva(
-                map_layer_rva,
-                map_layer.seed,
-                "PE64 EXE terminal-profile-dispatch stage-five seed",
+        LaterStagesInput {
+            header_checksum,
+            stage1_rva,
+            stage3_checksum_rva: root_slot(
+                root_rva,
+                root_header::SECONDARY_CHECKSUM + ROOT_LAYOUT_EXTRA,
+                "PE64 EXE terminal-profile-dispatch stage-three checksum",
             )?,
-            "PE64 EXE terminal-profile-dispatch stage-five seed",
-        )?,
-    )?;
-    let stage5_rva = stage5_before.destination;
-    let stage5_key = header_checksum ^ checksum4 ^ checksum5 ^ shared::advance_key(stage5_seed, 3);
-    shared::decrypt_stage(
-        &mut controller_image,
-        rva_offset(
-            stage5_descriptor_rva,
-            "PE64 EXE terminal-profile-dispatch stage-five descriptor",
-        )?,
-        stage5_key,
-        &layer_aes,
-        &layer_decoder_table,
-        Some(layer_program.map.as_ref()),
+            checksum_pairs_rva: checksum_pairs,
+            stage_descriptors: [
+                stage3_descriptor_rva,
+                stage3b_descriptor_rva,
+                stage4_descriptor_rva,
+                stage5_descriptor_rva,
+            ],
+            stage3_iterations: active_selector_records,
+            stage3_literal: Stage3Literal::Slot8,
+            require_in_place: true,
+            layer_aes: &layer_aes,
+            layer_decoder_table: &layer_decoder_table,
+        },
         cancellation,
-    )
-    .context("decrypting terminal-profile-dispatch stage five")?;
-    let stage5_range = range(
-        &controller_image,
-        stage5_before.destination,
-        stage5_before.destination_length,
-        "PE64 EXE terminal-profile-dispatch stage five",
     )?;
-    let terminal_layout = codec_discovery::terminal_layout(&controller_image[stage5_range])?;
+    let map_layer_rva = stage4_before.destination;
+    let stage5_rva = stage5_before.destination;
+    let profile = profile(stage5_before);
     let checksum_chain_slot = add_rva(
         stage5_rva,
         terminal_layout.checksum_list,
@@ -841,12 +639,6 @@ pub(super) fn recover(
         source,
         checksum_chain_slot,
         cancellation,
-    )?;
-    let file_program = exact_program_from_stage(
-        &controller_image,
-        stage5_before,
-        terminal_layout.file_program,
-        "PE64 EXE terminal-profile-dispatch file byte-program",
     )?;
     let ExactPostStage5Replay {
         block_table,

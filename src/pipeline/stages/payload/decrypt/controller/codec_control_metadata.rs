@@ -15,9 +15,9 @@ use super::codec_relocation::{
     ExactPostStage5Input, ExactPostStage5Replay, PostStage5Finalizer,
     finalize_post_stage5_as_authenticated_image, replay_exact_post_stage5,
 };
-use super::common_codec::{self, Family};
-use super::shared::{self, AL_PROGRAM_WINDOW_LENGTH, KonnInfo, StageDescriptor};
-use super::{ControllerFinalizer, ControllerProposal, codec_discovery, root_header};
+use super::common_codec::{self, Family, LaterStages, LaterStagesInput, Stage3Literal};
+use super::shared::{self, KonnInfo, StageDescriptor};
+use super::{ControllerFinalizer, ControllerProposal, root_header};
 
 const ROOT_CONTROL_LENGTH: usize = 0xc8;
 const ROOT_PRIMARY_ROTATION: u32 = 21;
@@ -100,31 +100,6 @@ fn checked_source_dword_stage(image: &[u8], rva: u32, label: &str) -> Result<Sta
     Ok(stage)
 }
 
-fn checked_controller_stage(image: &[u8], rva: u32, label: &str) -> Result<StageDescriptor> {
-    let stage = descriptor_at(image, rva, label)?;
-    ensure!(
-        stage.source_length != 0 && stage.destination_length != 0,
-        "{label} is not a populated controller stage"
-    );
-    checked_range(image.len(), stage.source, stage.source_length, label)?;
-    checked_range(
-        image.len(),
-        stage.destination,
-        stage.destination_length,
-        label,
-    )?;
-    Ok(stage)
-}
-
-fn checked_in_place_stage(image: &[u8], rva: u32, label: &str) -> Result<StageDescriptor> {
-    let stage = checked_controller_stage(image, rva, label)?;
-    ensure!(
-        stage.source == stage.destination,
-        "{label} is not an in-place controller stage"
-    );
-    Ok(stage)
-}
-
 fn root_matches(image: &[u8], info: &KonnInfo, root_rva: u32) -> Result<bool> {
     let root = rva_offset(root_rva, "PE64 DLL stage5 rooted control")?;
     let end = root
@@ -178,51 +153,6 @@ fn root_matches(image: &[u8], info: &KonnInfo, root_rva: u32) -> Result<bool> {
         && import_directory_is_structural
         && primary.source >= info[3]
         && primary_end <= controller_end)
-}
-
-fn stage_slot(
-    image: &[u8],
-    stage_base: u32,
-    stage_length: u32,
-    relative: u32,
-    slot_length: u32,
-    label: &str,
-) -> Result<u32> {
-    let stage_range = checked_range(image.len(), stage_base, stage_length, label)?;
-    let slot_rva = add_rva(stage_base, relative, label)?;
-    let slot_range = checked_range(image.len(), slot_rva, slot_length, label)?;
-    ensure!(
-        slot_range.start >= stage_range.start && slot_range.end <= stage_range.end,
-        "{label} lies outside its rooted controller stage"
-    );
-    Ok(slot_rva)
-}
-
-fn stage_output_slot(
-    image: &[u8],
-    stage: &StageDescriptor,
-    relative: u32,
-    slot_length: u32,
-    label: &str,
-) -> Result<u32> {
-    stage_slot(
-        image,
-        stage.destination,
-        stage.destination_length,
-        relative,
-        slot_length,
-        label,
-    )
-}
-
-fn stage_output_map(
-    image: &[u8],
-    stage: &StageDescriptor,
-    relative: u32,
-    label: &str,
-) -> Result<LfsrAlMapCandidate> {
-    let program_rva = stage_output_slot(image, stage, relative, AL_PROGRAM_WINDOW_LENGTH, label)?;
-    shared::exact_lfsr_al_map(image, program_rva, AL_PROGRAM_WINDOW_LENGTH, label)
 }
 
 pub(super) fn probe(
@@ -318,7 +248,6 @@ pub(super) fn recover(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let table = crc32_table();
     let primary_descriptor_rva = add_rva(
         root_rva,
         root_header::PRIMARY_DESCRIPTOR + extra,
@@ -355,165 +284,38 @@ pub(super) fn recover(
         layer_aes,
     } = common_codec::replay(&mut image, stage1, &info, Family::Metadata, cancellation)?;
 
-    let stage3 = checked_controller_stage(&image, stage3_descriptor_rva, "PE64 DLL stage5 stage3")?;
-    let stage3_checksum = checksum_at(
-        &image,
-        add_rva(
-            root_rva,
-            root_header::SECONDARY_CHECKSUM + extra,
-            "PE64 DLL stage5 stage3 checksum",
-        )?,
-        &table,
-        "PE64 DLL stage5 stage3 checksum",
-    )?;
-    let stage3_accumulator = shared::advance_key(
-        common_codec::stage3_seed(&image, stage1.source, checksum_pairs_rva)?,
-        4,
-    );
-    shared::decrypt_stage(
+    let LaterStages {
+        stage3,
+        stage3b,
+        stage4,
+        stage5,
+        layer_program,
+        file_program,
+        terminal: terminal_layout,
+    } = common_codec::replay_later_stages(
         &mut image,
-        rva_offset(stage3_descriptor_rva, "PE64 DLL stage5 stage3 descriptor")?,
-        root_checksum ^ stage3_checksum ^ stage3_accumulator,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("replaying codec-control-metadata stage3")?;
-    let stage3_range = checked_range(
-        image.len(),
-        stage3.destination,
-        stage3.destination_length,
-        "PE64 DLL stage5 stage3",
-    )?;
-    let stage3_literal_relative =
-        codec_discovery::stage_slot(&image[stage3_range], 0x8, "PE64 DLL stage5 stage3 literal")?;
-    let stage3_literal = read_u32(
-        &image,
-        rva_offset(
-            add_rva(
-                stage3.destination,
-                stage3_literal_relative,
-                "PE64 DLL stage5 stage3 literal",
+        LaterStagesInput {
+            header_checksum: root_checksum,
+            stage1_rva: stage1.source,
+            stage3_checksum_rva: add_rva(
+                root_rva,
+                root_header::SECONDARY_CHECKSUM + extra,
+                "PE64 DLL stage5 stage3 checksum",
             )?,
-            "PE64 DLL stage5 stage3 literal",
-        )?,
-    )?;
-
-    let stage3b =
-        checked_controller_stage(&image, stage3b_descriptor_rva, "PE64 DLL stage5 stage3b")?;
-    let stage3b_checksum = checksum_at(
-        &image,
-        add_rva(checksum_pairs_rva, 0x18, "PE64 DLL stage5 stage3b checksum")?,
-        &table,
-        "PE64 DLL stage5 stage3b checksum",
-    )?;
-    shared::decrypt_stage(
-        &mut image,
-        rva_offset(stage3b_descriptor_rva, "PE64 DLL stage5 stage3b descriptor")?,
-        root_checksum ^ stage3b_checksum ^ stage3_literal,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
+            checksum_pairs_rva,
+            stage_descriptors: [
+                stage3_descriptor_rva,
+                stage3b_descriptor_rva,
+                stage4_descriptor_rva,
+                stage5_descriptor_rva,
+            ],
+            stage3_iterations: 4,
+            stage3_literal: Stage3Literal::Slot8,
+            require_in_place: false,
+            layer_aes: &layer_aes,
+            layer_decoder_table: &layer_decoder_table,
+        },
         cancellation,
-    )
-    .context("replaying codec-control-metadata stage3b")?;
-    let stage3b_range = checked_range(
-        image.len(),
-        stage3b.destination,
-        stage3b.destination_length,
-        "PE64 DLL stage5 stage3b",
-    )?;
-    let stage3b_literal_relative = codec_discovery::stage_slot(
-        &image[stage3b_range],
-        0x20,
-        "PE64 DLL stage5 stage3b literal",
-    )?;
-    let stage3b_literal = !read_u32(
-        &image,
-        rva_offset(
-            add_rva(
-                stage3b.destination,
-                stage3b_literal_relative,
-                "PE64 DLL stage5 stage3b literal",
-            )?,
-            "PE64 DLL stage5 stage3b literal",
-        )?,
-    )?;
-
-    let stage4 = checked_controller_stage(&image, stage4_descriptor_rva, "PE64 DLL stage5 stage4")?;
-    let stage4_checksum = checksum_at(
-        &image,
-        add_rva(checksum_pairs_rva, 0x10, "PE64 DLL stage5 stage4 checksum")?,
-        &table,
-        "PE64 DLL stage5 stage4 checksum",
-    )?;
-    shared::decrypt_stage(
-        &mut image,
-        rva_offset(stage4_descriptor_rva, "PE64 DLL stage5 stage4 descriptor")?,
-        root_checksum ^ stage4_checksum ^ stage3b_literal,
-        &layer_aes,
-        &layer_decoder_table,
-        None,
-        cancellation,
-    )
-    .context("replaying codec-control-metadata byte-map stage")?;
-    let stage4_range = checked_range(
-        image.len(),
-        stage4.destination,
-        stage4.destination_length,
-        "PE64 DLL stage5 stage4",
-    )?;
-    let map_layer = codec_discovery::map_layer(&image[stage4_range])?;
-    let stage5_accumulator = shared::advance_key(
-        read_u32(
-            &image,
-            rva_offset(
-                add_rva(
-                    stage4.destination,
-                    map_layer.seed,
-                    "PE64 DLL stage5 stage4 accumulator seed",
-                )?,
-                "PE64 DLL stage5 stage4 accumulator seed",
-            )?,
-        )?,
-        3,
-    );
-    let stage5 = checked_in_place_stage(&image, stage5_descriptor_rva, "PE64 DLL stage5 stage5")?;
-    let layer_program = stage_output_map(
-        &image,
-        &stage4,
-        map_layer.program,
-        "PE64 DLL stage5 stage4 byte-map program",
-    )?;
-    let stage5_checksum = checksum_at(
-        &image,
-        add_rva(checksum_pairs_rva, 8, "PE64 DLL stage5 stage5 checksum")?,
-        &table,
-        "PE64 DLL stage5 stage5 checksum",
-    )?;
-    shared::decrypt_stage(
-        &mut image,
-        rva_offset(stage5_descriptor_rva, "PE64 DLL stage5 stage5 descriptor")?,
-        root_checksum ^ stage4_checksum ^ stage5_checksum ^ stage5_accumulator,
-        &layer_aes,
-        &layer_decoder_table,
-        Some(layer_program.map.as_ref()),
-        cancellation,
-    )
-    .context("replaying codec-control-metadata terminal stage")?;
-    let stage5_range = checked_range(
-        image.len(),
-        stage5.destination,
-        stage5.destination_length,
-        "PE64 DLL stage5 stage5",
-    )?;
-    let terminal_layout = codec_discovery::terminal_layout(&image[stage5_range])?;
-    let file_program = stage_output_map(
-        &image,
-        &stage5,
-        terminal_layout.file_program,
-        "PE64 DLL stage5 terminal file byte-map program",
     )?;
     let ExactPostStage5Replay {
         block_table,

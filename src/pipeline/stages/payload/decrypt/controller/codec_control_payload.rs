@@ -19,10 +19,12 @@ use super::super::{
     merged_payload_block_destination_ranges, payload_block_destination_range,
 };
 use super::shared::{
-    self, AL_PROGRAM_WINDOW_LENGTH, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES,
-    STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
 };
-use super::{codec_discovery, common_codec, root_header};
+use super::{
+    common_codec::{self, LaterStages, LaterStagesInput, Stage3Literal},
+    root_header,
+};
 
 /// A fully structural root probe for this AMD64 executable controller layout.
 pub(crate) struct Probe {
@@ -87,22 +89,6 @@ fn range(image: &[u8], start: u32, length: u32, label: &str) -> Result<Range<usi
     checked_range(image.len(), start, length, label)
 }
 
-fn stage_relative_rva(
-    stage: StageDescriptor,
-    relative: u32,
-    length: u32,
-    label: &str,
-) -> Result<u32> {
-    let end = relative
-        .checked_add(length)
-        .with_context(|| format!("{label} relative range overflows"))?;
-    ensure!(
-        end <= stage.destination_length,
-        "{label} lies outside its rooted producer stage"
-    );
-    add_rva(stage.destination, relative, label)
-}
-
 fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool> {
     let root = usize::try_from(root).context("root RVA does not fit usize")?;
     let Some(control) = image.get(root..root.saturating_add(0xc8)) else {
@@ -133,18 +119,6 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
     let checksum =
         shared::read_stage_descriptor(image, root + root_header::PRIMARY_CHECKSUM as usize)?;
     Ok(checksum.source == info[6] && checksum.source_length >= 0x1000)
-}
-
-fn validate_in_place_stage(stage: StageDescriptor, label: &str) -> Result<()> {
-    ensure!(
-        stage.source == stage.destination,
-        "native {label} source and destination differ"
-    );
-    ensure!(
-        stage.source_length != 0 && stage.source_length < stage.destination_length,
-        "native {label} compressed input shape is invalid"
-    );
-    Ok(())
 }
 
 fn transform_shift2_descriptor(
@@ -297,24 +271,10 @@ pub(super) fn probe(
     };
     base_image[controller_range.clone()].copy_from_slice(&bootstrap_image[controller_range]);
     let mut controller_image = base_image.clone();
-    let mut output_image = match source.pe.map_image(source.packed) {
+    let output_image = match root_header::output_image(source, &info) {
         Ok(image) => image,
         Err(_) => return Ok(None),
     };
-    let outer_length = match u32::try_from(source.outer.len()) {
-        Ok(length) => length,
-        Err(_) => return Ok(None),
-    };
-    let output_outer = match range(
-        &output_image,
-        source.bootstrap.destination_rva,
-        outer_length,
-        "native output bootstrap range",
-    ) {
-        Ok(range) => range,
-        Err(_) => return Ok(None),
-    };
-    output_image[output_outer].copy_from_slice(source.outer.as_slice());
     let Some(root) = root_header::find_root(&controller_image, &info, 0, |root| {
         let relative = root.wrapping_sub(info[6]);
         relative != 0x1a58
@@ -385,7 +345,6 @@ pub(super) fn recover(
         primary_checksum,
         primary_literal,
     } = probe;
-    let table = crc32_table();
     let primary_descriptor = add_rva(
         root,
         root_header::PRIMARY_DESCRIPTOR,
@@ -426,163 +385,37 @@ pub(super) fn recover(
         cancellation,
     )?;
 
-    let checksum2 = checksum_descriptor(
-        &base_image,
-        add_rva(
-            root,
-            root_header::SECONDARY_CHECKSUM,
-            "native stage3 checksum",
-        )?,
-        &table,
-        "native stage3 checksum",
-    )?;
-    let accum = shared::advance_key(
-        common_codec::stage3_seed(&base_image, stage1.source, checksum_pairs)?,
-        4,
-    );
-    let stage3_before = descriptor(&base_image, stage3_descriptor, "native stage3 descriptor")?;
-    validate_in_place_stage(stage3_before, "stage3")?;
-    shared::decrypt_stage(
+    let LaterStages {
+        stage5: stage5_before,
+        layer_program,
+        file_program,
+        terminal: terminal_layout,
+        ..
+    } = common_codec::replay_later_stages(
         &mut base_image,
-        usize::try_from(stage3_descriptor)
-            .context("native stage3 descriptor RVA does not fit usize")?,
-        header_checksum ^ checksum2 ^ accum,
-        &layer_aes,
-        &layer_decoder,
-        None,
+        LaterStagesInput {
+            header_checksum,
+            stage1_rva: stage1.source,
+            stage3_checksum_rva: add_rva(
+                root,
+                root_header::SECONDARY_CHECKSUM,
+                "native stage3 checksum",
+            )?,
+            checksum_pairs_rva: checksum_pairs,
+            stage_descriptors: [
+                stage3_descriptor,
+                stage3b_descriptor,
+                stage4_descriptor,
+                stage5_descriptor,
+            ],
+            stage3_iterations: 4,
+            stage3_literal: Stage3Literal::Slot8,
+            require_in_place: true,
+            layer_aes: &layer_aes,
+            layer_decoder_table: &layer_decoder,
+        },
         cancellation,
     )?;
-    let stage3_range = range(
-        &base_image,
-        stage3_before.destination,
-        stage3_before.destination_length,
-        "native stage3",
-    )?;
-    let v4_relative =
-        codec_discovery::stage_slot(&base_image[stage3_range], 0x8, "native stage3 literal")?;
-    let v4_at = add_rva(
-        stage3_before.destination,
-        v4_relative,
-        "native stage3 literal",
-    )?;
-    let v4 = read_u32(
-        &base_image,
-        usize::try_from(v4_at).context("native stage3 literal RVA does not fit usize")?,
-    )?;
-    ensure!(v4 != 0, "native stage3 literal is zero");
-
-    let stage3b_before = descriptor(&base_image, stage3b_descriptor, "native stage3b descriptor")?;
-    validate_in_place_stage(stage3b_before, "stage3b")?;
-    let checksum3 = checksum_descriptor(
-        &base_image,
-        add_rva(checksum_pairs, 24, "native stage3 checksum pair")?,
-        &table,
-        "native stage3 checksum pair",
-    )?;
-    shared::decrypt_stage(
-        &mut base_image,
-        usize::try_from(stage3b_descriptor)
-            .context("native stage3b descriptor RVA does not fit usize")?,
-        header_checksum ^ checksum3 ^ v4,
-        &layer_aes,
-        &layer_decoder,
-        None,
-        cancellation,
-    )?;
-    let stage3b_range = range(
-        &base_image,
-        stage3b_before.destination,
-        stage3b_before.destination_length,
-        "native stage3b",
-    )?;
-    let v5_relative =
-        codec_discovery::stage_slot(&base_image[stage3b_range], 0x20, "native stage3b literal")?;
-    let v5_at = add_rva(
-        stage3b_before.destination,
-        v5_relative,
-        "native stage3b literal",
-    )?;
-    let v5 = !read_u32(
-        &base_image,
-        usize::try_from(v5_at).context("native stage3b literal RVA does not fit usize")?,
-    )?;
-
-    let stage4_before = descriptor(&base_image, stage4_descriptor, "native stage4 descriptor")?;
-    validate_in_place_stage(stage4_before, "stage4")?;
-    let checksum4 = checksum_descriptor(
-        &base_image,
-        add_rva(checksum_pairs, 16, "native stage4 checksum pair")?,
-        &table,
-        "native stage4 checksum pair",
-    )?;
-    shared::decrypt_stage(
-        &mut base_image,
-        usize::try_from(stage4_descriptor)
-            .context("native stage4 descriptor RVA does not fit usize")?,
-        header_checksum ^ checksum4 ^ v5,
-        &layer_aes,
-        &layer_decoder,
-        None,
-        cancellation,
-    )?;
-    let stage4_range = range(
-        &base_image,
-        stage4_before.destination,
-        stage4_before.destination_length,
-        "native stage4",
-    )?;
-    let map_layer = codec_discovery::map_layer(&base_image[stage4_range])?;
-    let layer_program_rva = stage_relative_rva(
-        stage4_before,
-        map_layer.program,
-        AL_PROGRAM_WINDOW_LENGTH,
-        "native layer byte-program",
-    )?;
-    let layer_program = shared::exact_lfsr_al_map(
-        &base_image,
-        layer_program_rva,
-        AL_PROGRAM_WINDOW_LENGTH,
-        "native layer byte-program",
-    )?;
-
-    let stage5_before = descriptor(&base_image, stage5_descriptor, "native stage5 descriptor")?;
-    validate_in_place_stage(stage5_before, "stage5")?;
-    let checksum5 = checksum_descriptor(
-        &base_image,
-        add_rva(checksum_pairs, 8, "native stage5 checksum pair")?,
-        &table,
-        "native stage5 checksum pair",
-    )?;
-    let accum2_at = add_rva(
-        stage4_before.destination,
-        map_layer.seed,
-        "native stage4 accumulator",
-    )?;
-    let accum2 = shared::advance_key(
-        read_u32(
-            &base_image,
-            usize::try_from(accum2_at)
-                .context("native stage4 accumulator RVA does not fit usize")?,
-        )?,
-        3,
-    );
-    shared::decrypt_stage(
-        &mut base_image,
-        usize::try_from(stage5_descriptor)
-            .context("native stage5 descriptor RVA does not fit usize")?,
-        header_checksum ^ checksum4 ^ checksum5 ^ accum2,
-        &layer_aes,
-        &layer_decoder,
-        Some(layer_program.map.as_ref()),
-        cancellation,
-    )?;
-    let stage5_range = range(
-        &base_image,
-        stage5_before.destination,
-        stage5_before.destination_length,
-        "native stage5",
-    )?;
-    let terminal_layout = codec_discovery::terminal_layout(&base_image[stage5_range])?;
     let payload_slot = add_rva(
         stage5_before.destination,
         terminal_layout.payload_list,
@@ -591,18 +424,6 @@ pub(super) fn recover(
     let payload_list = read_u32(
         &base_image,
         usize::try_from(payload_slot).context("native payload list slot RVA does not fit usize")?,
-    )?;
-    let file_program_rva = stage_relative_rva(
-        stage5_before,
-        terminal_layout.file_program,
-        AL_PROGRAM_WINDOW_LENGTH,
-        "native file byte-program",
-    )?;
-    let file_program = shared::exact_lfsr_al_map(
-        &base_image,
-        file_program_rva,
-        AL_PROGRAM_WINDOW_LENGTH,
-        "native file byte-program",
     )?;
     let blocks = parse_payload_lists(&mut base_image, payload_list, source, cancellation)?;
     let block_table = PayloadBlockTable {
