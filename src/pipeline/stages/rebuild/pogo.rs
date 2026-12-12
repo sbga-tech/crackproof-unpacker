@@ -9,9 +9,9 @@ use crate::pipeline::stages::imports::{ImportSymbol, LoaderDiscovery};
 use super::{
     BASE_RELOCATION_BLOCK_HEADER_SIZE, BASE_RELOCATION_DIRECTORY, EXCEPTION_DIRECTORY,
     EXPORT_DIRECTORY, IAT_DIRECTORY, IMAGE_IMPORT_DESCRIPTOR_SIZE, IMPORT_DIRECTORY, ScanBudget,
-    canonical_import_graph, covered_by_destinations, parse_export_candidate,
-    parse_import_candidate, parse_relocation_candidate, resource_node, rva_slice, u32_at,
-    assess_exception_directory, validate_base_relocation_directory, validate_debug_directory,
+    assess_exception_directory, canonical_import_graph, covered_by_destinations,
+    parse_export_candidate, parse_import_candidate, parse_relocation_candidate, resource_node,
+    rva_slice, u32_at, validate_base_relocation_directory, validate_debug_directory,
 };
 
 const DEBUG_DIRECTORY: usize = 6;
@@ -55,24 +55,29 @@ pub(super) struct PogoRecovery {
     pub(super) defect: Option<super::SourceDefect>,
 }
 
+pub(super) enum PogoOutcome {
+    Recovered(PogoRecovery),
+    NotApplicable(Vec<u8>),
+}
+
 pub(super) fn recover(
-    mapped: &[u8],
+    mut mapped: Vec<u8>,
     pe: &Pe,
     discovery: &LoaderDiscovery,
     destination_ranges: &[Range<u32>],
-) -> Result<Option<PogoRecovery>> {
-    let Some(gctl) = parse_pogo(mapped, pe, destination_ranges, GCTL_SIGNATURE)? else {
-        return Ok(None);
+) -> Result<PogoOutcome> {
+    let Some(gctl) = parse_pogo(&mapped, pe, destination_ranges, GCTL_SIGNATURE)? else {
+        return Ok(PogoOutcome::NotApplicable(mapped));
     };
     let Some(grouped) = group_contributions(&gctl)? else {
-        return Ok(None);
+        return Ok(PogoOutcome::NotApplicable(mapped));
     };
     if !has_import_topology(&gctl) {
-        return Ok(None);
+        return Ok(PogoOutcome::NotApplicable(mapped));
     }
-    let relocation = recover_relocations(mapped, pe, destination_ranges, &grouped)?;
+    let relocation = recover_relocations(&mapped, pe, destination_ranges, &grouped)?;
     let Some(relocation) = relocation else {
-        return Ok(None);
+        return Ok(PogoOutcome::NotApplicable(mapped));
     };
 
     let mut recovered_pe = recovered_pe(pe, &grouped, relocation)?;
@@ -82,10 +87,30 @@ pub(super) fn recover(
         image_len <= mapped.len(),
         "POGO SizeOfImage exceeds mapped image"
     );
-    let mut recovered_mapped = mapped[..image_len].to_vec();
-
-    let (imports, iat) = restore_imports(&mut recovered_mapped, &recovered_pe, discovery, &gctl)?;
     let export = unique_contribution(&gctl, ".edata").map(|value| value.range.clone());
+    let export_directory = if let Some(range) = export {
+        let directory = DataDirectory {
+            virtual_address: range.start,
+            size: range.end - range.start,
+        };
+        let Some(parsed) =
+            parse_export_candidate(&mapped[..image_len], &recovered_pe, range.start)?
+        else {
+            return Ok(PogoOutcome::NotApplicable(mapped));
+        };
+        if parsed.size > directory.size {
+            return Ok(PogoOutcome::NotApplicable(mapped));
+        }
+        Some(directory)
+    } else {
+        None
+    };
+    if has_unmapped_data(&mapped[..image_len], &recovered_pe)? {
+        return Ok(PogoOutcome::NotApplicable(mapped));
+    }
+
+    mapped.truncate(image_len);
+    let (imports, iat) = restore_imports(&mut mapped, &recovered_pe, discovery, &gctl)?;
     let resources = grouped.get(&SectionKind::Resource).cloned();
     let exception = grouped.get(&SectionKind::Pdata).cloned();
     let debug = pe
@@ -94,29 +119,13 @@ pub(super) fn recover(
         .copied()
         .filter(|directory| !directory.is_empty())
         .context("POGO layout has no Debug Directory")?;
-    let load_config = recover_load_config(&recovered_mapped, &recovered_pe, &gctl)?;
+    let load_config = recover_load_config(&mapped, &recovered_pe, &gctl)?;
 
-    let export_directory = if let Some(range) = export {
-        let directory = DataDirectory {
-            virtual_address: range.start,
-            size: range.end - range.start,
-        };
-        let Some(parsed) = parse_export_candidate(&recovered_mapped, &recovered_pe, range.start)?
-        else {
-            return Ok(None);
-        };
-        if parsed.size > directory.size {
-            return Ok(None);
-        }
-        Some(directory)
-    } else {
-        None
-    };
     let resource_directory = resources
         .map(|range| {
             let mut resource_nodes = 0usize;
             let resource_end = resource_node(
-                &recovered_mapped,
+                &mapped,
                 &recovered_pe,
                 range.start,
                 range.start,
@@ -139,12 +148,12 @@ pub(super) fn recover(
         size: range.end - range.start,
     });
     let defect = if let Some(exception) = exception_directory {
-        assess_exception_directory(&recovered_mapped, &recovered_pe, exception, Some(discovery))?
+        assess_exception_directory(&mapped, &recovered_pe, exception, Some(discovery))?
     } else {
         None
     };
-    validate_base_relocation_directory(&recovered_mapped, &recovered_pe, relocation)?;
-    validate_debug_directory(&recovered_mapped, &recovered_pe, debug)?;
+    validate_base_relocation_directory(&mapped, &recovered_pe, relocation)?;
+    validate_debug_directory(&mapped, &recovered_pe, debug)?;
 
     let mut directories = vec![
         (IMPORT_DIRECTORY, imports),
@@ -181,12 +190,8 @@ pub(super) fn recover(
         }
     }
 
-    if has_unmapped_data(&recovered_mapped, &recovered_pe)? {
-        return Ok(None);
-    }
-
-    Ok(Some(PogoRecovery {
-        mapped: recovered_mapped,
+    Ok(PogoOutcome::Recovered(PogoRecovery {
+        mapped,
         pe: recovered_pe,
         directories,
         defect,

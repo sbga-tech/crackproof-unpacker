@@ -146,12 +146,17 @@ pub(crate) fn rebuild(input: ReconstructionInput<'_>) -> Result<(Vec<u8>, Option
     );
     validate_entry_evidence(&mapped, &decrypted_pe, output_entry)?;
     validate_loader_graph(&decrypted_pe, &discovery)?;
-    if import_profile == ImportProfile::EncodedLoader
-        && let Some(recovery) =
-            pogo::recover(&mapped, &decrypted_pe, &discovery, &destination_ranges)
-                .context("recovering native layout from authenticated POGO metadata")?
-    {
-        return rebuild_pogo(recovery, output_entry, &discovery);
+    if import_profile == ImportProfile::EncodedLoader {
+        match pogo::recover(mapped, &decrypted_pe, &discovery, &destination_ranges)
+            .context("recovering native layout from authenticated POGO metadata")?
+        {
+            pogo::PogoOutcome::Recovered(recovery) => {
+                return rebuild_pogo(recovery, output_entry, &discovery);
+            }
+            pogo::PogoOutcome::NotApplicable(returned) => {
+                mapped = returned;
+            }
+        }
     }
     let iat_directory = iat_directory(&decrypted_pe, &discovery)?;
 
@@ -3496,6 +3501,9 @@ fn scan_import_candidates(mapped: &[u8], pe: &Pe) -> Result<Vec<ImportCandidate>
                     || name_rva >= size_of_image
                     || first_thunk >= size_of_image
                     || original >= size_of_image
+                    || mapped
+                        .get(name_rva as usize)
+                        .is_none_or(|&byte| !printable(byte))
                 {
                     continue;
                 }
@@ -3742,6 +3750,9 @@ fn scan_export(mapped: &[u8], pe: &Pe) -> Result<Option<ExportCandidate>> {
                     || names > functions
                     || name_rva == 0
                     || name_rva >= size_of_image
+                    || mapped
+                        .get(name_rva as usize)
+                        .is_none_or(|&byte| !printable(byte))
                     || eat == 0
                     || eat >= size_of_image
                     || (names != 0
