@@ -61,8 +61,6 @@ const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
 pub(crate) struct Probe {
     info: KonnInfo,
     base_image: Vec<u8>,
-    pristine_outer_range: Range<usize>,
-    pristine_outer_bytes: Vec<u8>,
     anchor_rva: u32,
     header_checksum: u32,
     primary_checksum: u32,
@@ -139,8 +137,6 @@ pub(super) struct StandardPostMapLayerReplay {
 }
 
 pub(crate) struct Finalizer {
-    pristine_outer_range: Range<usize>,
-    pristine_outer_bytes: Vec<u8>,
     anchor_rva: u32,
     primary_rva: u32,
     codec_rva: u32,
@@ -156,7 +152,9 @@ pub(crate) struct Finalizer {
     terminal: PostStage5Finalizer,
     metadata: HeaderMetadata,
 }
-fn managed_com_descriptor(source: &BoundPayloadSource<'_>) -> Option<crate::pe::DataDirectory> {
+pub(super) fn managed_com_descriptor(
+    source: &BoundPayloadSource<'_>,
+) -> Option<crate::pe::DataDirectory> {
     source
         .pe
         .directories
@@ -832,56 +830,21 @@ fn validate_authenticated_post_stage5_plan(
     Ok(())
 }
 
-/// Restores the post-KONN controller outer around authenticated payload output.
-fn restore_pristine_konn_outer_gaps(
-    image: &mut [u8],
-    outer_range: &Range<usize>,
-    pristine_outer: &[u8],
-    destination_ranges: &[Range<u32>],
-) -> Result<()> {
-    ensure!(
-        outer_range.start <= outer_range.end && outer_range.end <= image.len(),
-        "pristine KONN outer range exceeds authenticated image"
-    );
-    ensure!(
-        pristine_outer.len() == outer_range.len(),
-        "pristine KONN outer snapshot length does not match its range"
-    );
-    let outer_start =
-        u32::try_from(outer_range.start).context("pristine KONN outer start exceeds u32")?;
-    let outer_end =
-        u32::try_from(outer_range.end).context("pristine KONN outer end exceeds u32")?;
-    let mut cursor = outer_range.start;
-    for destination in destination_ranges
-        .iter()
-        .skip_while(|destination| destination.end <= outer_start)
-    {
-        ensure!(
-            destination.start <= destination.end,
-            "authenticated payload destination range is inverted"
-        );
-        if destination.start >= outer_end {
-            break;
-        }
-        let preserved_start = usize::try_from(destination.start)
-            .context("authenticated payload destination start does not fit usize")?
-            .max(outer_range.start);
-        let preserved_end = usize::try_from(destination.end)
-            .context("authenticated payload destination end does not fit usize")?
-            .min(outer_range.end);
-        if cursor < preserved_start {
-            let snapshot_start = cursor - outer_range.start;
-            let snapshot_end = preserved_start - outer_range.start;
-            image[cursor..preserved_start]
-                .copy_from_slice(&pristine_outer[snapshot_start..snapshot_end]);
-        }
-        cursor = cursor.max(preserved_end);
-    }
-    if cursor < outer_range.end {
-        let snapshot_start = cursor - outer_range.start;
-        image[cursor..outer_range.end].copy_from_slice(&pristine_outer[snapshot_start..]);
-    }
-    Ok(())
+fn materialize_native_payload_base(source: &BoundPayloadSource<'_>) -> Result<Vec<u8>> {
+    let mut image = source
+        .pe
+        .map_image(source.packed)
+        .context("mapping packed PE for native DLL payload replay")?;
+    let start = usize::try_from(source.bootstrap.destination_rva)
+        .context("native DLL bootstrap destination does not fit usize")?;
+    let end = start
+        .checked_add(source.outer.len())
+        .context("native DLL bootstrap range overflows")?;
+    image
+        .get_mut(start..end)
+        .context("native DLL bootstrap range exceeds mapped image")?
+        .copy_from_slice(&source.outer);
+    Ok(image)
 }
 
 fn decrypted_image_from_authenticated_terminal(
@@ -952,13 +915,6 @@ pub(super) fn probe_rooted(
         mut image,
         anchor_rva,
     } = rooted;
-    let pristine_outer_range = checked_range(
-        image.len(),
-        info[3],
-        info[5],
-        "pristine KONN controller outer range",
-    )?;
-    let pristine_outer_bytes = image[pristine_outer_range.clone()].to_vec();
     let table = crc32_table();
     prepare_checksum_header(&mut image, source, anchor_rva)?;
     let header_checksum = bounded_header_checksum_list(&image, anchor_rva, &table, cancellation)?;
@@ -996,8 +952,6 @@ pub(super) fn probe_rooted(
     Ok(Probe {
         info,
         base_image: image,
-        pristine_outer_range,
-        pristine_outer_bytes,
         anchor_rva,
         header_checksum,
         primary_checksum,
@@ -1017,8 +971,6 @@ pub(super) fn recover(
     let Probe {
         info,
         base_image: mut image,
-        pristine_outer_range,
-        pristine_outer_bytes,
         anchor_rva: anchor,
         header_checksum,
         primary_checksum,
@@ -1219,13 +1171,16 @@ pub(super) fn recover(
     )
     .context("replaying ordinary descriptor terminal")?;
 
+    let base_image = if managed_com_descriptor(source).is_some() {
+        image
+    } else {
+        materialize_native_payload_base(source)?
+    };
     Ok(ControllerProposal {
-        base_image: image,
+        base_image,
         block_table,
         candidate,
         finalizer: ControllerFinalizer::CodecRelocation(Finalizer {
-            pristine_outer_range,
-            pristine_outer_bytes,
             anchor_rva: anchor,
             primary_rva: primary,
             codec_rva: codec,
@@ -1259,18 +1214,11 @@ pub(super) fn finalize(
             authenticated,
         )?
     } else {
-        let mut recovered = finalize_post_stage5_as_authenticated_image(
+        finalize_post_stage5_as_authenticated_image(
             block_table,
             &finalizer.terminal,
             authenticated,
-        )?;
-        restore_pristine_konn_outer_gaps(
-            &mut recovered.image,
-            &finalizer.pristine_outer_range,
-            &finalizer.pristine_outer_bytes,
-            &recovered.destination_ranges,
-        )?;
-        recovered
+        )?
     };
     recovered.decryption_details.selected_controller = Some(SelectedController::CodecRelocation(
         SelectedCodecRelocationController {
