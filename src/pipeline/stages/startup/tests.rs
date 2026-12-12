@@ -5,10 +5,10 @@ use super::{
     },
     *,
 };
-use crate::pe::{DataDirectory, Machine, Section};
+use crate::pe::{
+    DataDirectory, IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_SCN_MEM_WRITE, Machine, Section,
+};
 
-const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
-const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const AMD64_DEFAULT_SECURITY_COOKIE: u64 = 0x0000_2b99_2ddf_a232;
 const MAX_EXECUTABLE_JUMPS: usize = 65_536;
 

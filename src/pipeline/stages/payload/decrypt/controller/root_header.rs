@@ -2,14 +2,15 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::super::source::BoundPayloadSource;
 use super::shared::{self, KonnInfo, MAX_STAGE_LIST_ENTRIES};
+use crate::pe::{
+    IMAGE_DIRECTORY_ENTRY_ARCHITECTURE as ARCHITECTURE,
+    IMAGE_DIRECTORY_ENTRY_BASERELOC as BASE_RELOCATION, IMAGE_DIRECTORY_ENTRY_IMPORT as IMPORT,
+    IMAGE_DIRECTORY_ENTRY_RESOURCE as RESOURCE, IMAGE_DIRECTORY_ENTRY_TLS as TLS_DIRECTORY,
+};
 use crate::pipeline::cancellation::CancellationToken;
 use crate::util::bytes::{checked_u32_range, read_u32, write_u32};
 
-const IMPORT: usize = 1;
-const RESOURCE: usize = 2;
-const BASE_RELOCATION: usize = 5;
-const ARCHITECTURE: usize = 7;
-pub(super) const TLS: usize = 9;
+pub(super) const TLS: usize = TLS_DIRECTORY;
 
 pub(super) const PRIMARY_LITERAL: u32 = 0x14;
 pub(super) const SECONDARY_CHECKSUM: u32 = 0x30;

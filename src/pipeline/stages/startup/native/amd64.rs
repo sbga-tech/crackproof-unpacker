@@ -1,12 +1,11 @@
 use super::super::sparse::{SparsePageKey, SparseTextLayout};
 use super::super::*;
-use crate::pe::Pe;
+use crate::pe::{IMAGE_DIRECTORY_ENTRY_EXCEPTION, Pe};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const AMD64_DEFAULT_SECURITY_COOKIE: u64 = 0x0000_2b99_2ddf_a232;
 const MAX_SEMANTIC_VENEERS: usize = 4_096;
 const MAX_EXECUTABLE_JUMPS: usize = 1 << 20;

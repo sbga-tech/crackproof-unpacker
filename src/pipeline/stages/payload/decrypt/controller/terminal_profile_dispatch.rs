@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::pe::IMAGE_DIRECTORY_ENTRY_RESOURCE as RESOURCE_DIRECTORY;
 use crate::pipeline::cancellation::{CancellationToken, Cancelled};
 use crate::pipeline::outcome::{
     RootedNativeControllerGraphNode, RootedNativeControllerNodeKind,
@@ -19,7 +20,9 @@ use super::codec_relocation::{
 use super::common_codec::{self, Family, LaterStages, LaterStagesInput, Stage3Literal};
 use super::root_header;
 use super::shared::{
-    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE,
+    StageDescriptor, add_rva, checksum_at_rva as checksum_descriptor,
+    descriptor_at_rva as descriptor, image_range as range, rva_offset,
 };
 
 const ROOT_LAYOUT_EXTRA: u32 = 8;
@@ -33,7 +36,6 @@ const CONTROLLER_METADATA_LENGTH: u32 = 0x90;
 const METADATA_DIRECTORIES_OFFSET: u32 = 0x10;
 const CONTROLLER_DIRECTORIES_LENGTH: usize = 0x80;
 const DATA_DIRECTORY_LENGTH: usize = 8;
-const RESOURCE_DIRECTORY: usize = 2;
 
 /// The two terminal layouts reached by the fixed terminal-profile-dispatch prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,27 +89,6 @@ pub(crate) struct Finalizer {
     pub(super) layer_program: LfsrAlMapCandidate,
     metadata: HeaderMetadata,
     terminal: PostStage5Finalizer,
-}
-
-fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
-    base.checked_add(relative)
-        .with_context(|| format!("{label} RVA overflows"))
-}
-
-fn rva_offset(rva: u32, label: &str) -> Result<usize> {
-    usize::try_from(rva).with_context(|| format!("{label} RVA does not fit host address space"))
-}
-
-fn descriptor(image: &[u8], at: u32, label: &str) -> Result<StageDescriptor> {
-    shared::read_stage_descriptor(image, rva_offset(at, label)?)
-}
-
-fn range(image: &[u8], start: u32, length: u32, label: &str) -> Result<std::ops::Range<usize>> {
-    checked_range(image.len(), start, length, label)
-}
-
-fn checksum_descriptor(image: &[u8], at: u32, table: &[u32; 256], label: &str) -> Result<u32> {
-    shared::checksum_descriptor(image, rva_offset(at, label)?, table)
 }
 
 fn root_slot(root: u32, relative: u32, label: &str) -> Result<u32> {

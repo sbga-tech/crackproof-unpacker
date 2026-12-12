@@ -1,5 +1,3 @@
-use std::ops::Range;
-
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::pipeline::cancellation::CancellationToken;
@@ -7,7 +5,7 @@ use crate::pipeline::outcome::{
     DecryptionDetails, SelectedCodecControlPayloadController, SelectedController,
 };
 use crate::pipeline::stages::payload::nested::{LfsrAlMapCandidate, crc32_table};
-use crate::util::bytes::{checked_u32_range as checked_range, read_u32};
+use crate::util::bytes::read_u32;
 
 use super::super::replay::{
     AuthenticatedPayloadPlan, PayloadMaterializationPlan, PayloadPlanCandidate,
@@ -19,7 +17,9 @@ use super::super::{
     merged_payload_block_destination_ranges, payload_block_destination_range,
 };
 use super::shared::{
-    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE,
+    StageDescriptor, add_rva, checksum_at_rva as checksum_descriptor,
+    descriptor_at_rva as descriptor, image_range as range, relative_offset as offset,
 };
 use super::{
     common_codec::{self, LaterStages, LaterStagesInput, Stage3Literal},
@@ -57,35 +57,6 @@ pub(crate) struct Finalizer {
     file_decoder_table: Vec<u8>,
     layer_program: LfsrAlMapCandidate,
     file_program: LfsrAlMapCandidate,
-}
-
-fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
-    base.checked_add(relative)
-        .with_context(|| format!("{label} RVA overflows"))
-}
-
-fn offset(base: u32, relative: u32, label: &str) -> Result<usize> {
-    usize::try_from(add_rva(base, relative, label)?)
-        .with_context(|| format!("{label} RVA does not fit usize"))
-}
-
-fn descriptor(image: &[u8], at: u32, label: &str) -> Result<StageDescriptor> {
-    shared::read_stage_descriptor(
-        image,
-        usize::try_from(at).with_context(|| format!("{label} RVA does not fit usize"))?,
-    )
-}
-
-fn checksum_descriptor(image: &[u8], at: u32, table: &[u32; 256], label: &str) -> Result<u32> {
-    shared::checksum_descriptor(
-        image,
-        usize::try_from(at).with_context(|| format!("{label} RVA does not fit usize"))?,
-        table,
-    )
-}
-
-fn range(image: &[u8], start: u32, length: u32, label: &str) -> Result<Range<usize>> {
-    checked_range(image.len(), start, length, label)
 }
 
 fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool> {

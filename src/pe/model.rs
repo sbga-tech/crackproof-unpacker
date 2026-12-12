@@ -5,7 +5,26 @@ use anyhow::{Context, Result, ensure};
 pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014c;
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 pub(crate) const IMAGE_FILE_DLL: u16 = 0x2000;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_RESOURCE: usize = 2;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_ARCHITECTURE: usize = 7;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_IAT: usize = 12;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
+pub(crate) const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+pub(crate) const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+pub(crate) const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
+pub(crate) const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+pub(crate) const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+#[cfg(test)]
+pub(crate) const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
 pub(super) const DOS_HEADER_SIZE: usize = 0x40;
 pub(super) const PE_SIGNATURE_SIZE: usize = 4;
@@ -14,7 +33,7 @@ pub(super) const PE32_OPTIONAL_HEADER_MAGIC: u16 = 0x010b;
 pub(super) const PE32_PLUS_OPTIONAL_HEADER_MAGIC: u16 = 0x020b;
 pub(super) const PE32_FIXED_OPTIONAL_HEADER_SIZE: usize = 96;
 pub(super) const PE32_PLUS_FIXED_OPTIONAL_HEADER_SIZE: usize = 112;
-pub(super) const SECTION_HEADER_SIZE: usize = 40;
+pub(crate) const SECTION_HEADER_SIZE: usize = 40;
 pub(super) const MAX_PE_SECTIONS: usize = 96;
 // Mapping untrusted SizeOfImage values must not request an unbounded heap allocation.
 pub(super) const MAX_MAPPABLE_IMAGE_SIZE: u32 = 512 * 1024 * 1024;
@@ -22,7 +41,6 @@ pub(super) const PE_PAGE_SIZE: u32 = 0x1000;
 pub(super) const MIN_STANDARD_FILE_ALIGNMENT: u32 = 0x200;
 pub(super) const MAX_FILE_ALIGNMENT: u32 = 0x1_0000;
 pub(super) const IMAGE_BASE_ALIGNMENT: u64 = 0x1_0000;
-
 /// The only executable optional-header forms accepted by the unpacker.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PeKind {

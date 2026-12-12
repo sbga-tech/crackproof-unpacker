@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 
-use crate::pe::Pe;
+use crate::pe::{IMAGE_DIRECTORY_ENTRY_IMPORT as IMPORT_DIRECTORY, Pe};
 
 use super::{
     DESCRIPTOR_SIZE, DiscoveryBudget, ImportModule, ImportSymbol, LoaderDiscovery, MappedImage,
@@ -9,7 +9,6 @@ use super::{
     validate_discovery_modules,
 };
 
-const IMPORT_DIRECTORY: usize = 1;
 const MAX_STANDARD_DESCRIPTORS: usize = 4_096;
 const MAX_STANDARD_THUNKS: usize = 1_000_000;
 const MAX_STANDARD_STRING: usize = 4_096;

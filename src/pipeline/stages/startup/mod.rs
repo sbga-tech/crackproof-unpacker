@@ -1,11 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::ops::Range;
 
+pub(crate) use crate::pe::{
+    IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+};
 use crate::pe::{Machine, Pe, PeKind, PointerWidth};
-
-pub(crate) const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
-pub(crate) const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
-pub(crate) const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
 pub(crate) const DIRECT_REL32_LEN: usize = 5;
 pub(crate) const SEMANTIC_VENEER_LEN: usize = DIRECT_REL32_LEN * 2;
 pub(crate) const CRT_STARTUP_PROLOGUE_LEN: usize = 12;

@@ -1,5 +1,6 @@
 use std::{mem::size_of, ops::Range};
 
+pub(crate) use crate::pe::IMAGE_SCN_MEM_EXECUTE;
 use crate::pe::Pe;
 use crate::pipeline::cancellation::CancellationToken;
 use crate::pipeline::progress::ProgressMilestones;
@@ -14,7 +15,6 @@ use crate::pipeline::stages::detect::{
 pub(crate) const KONN_MAGIC: u32 = u32::from_le_bytes(*b"KONN");
 pub(crate) const KONN_WORD_COUNT: usize = 8;
 pub(crate) const KONN_DESCRIPTOR_SIZE: usize = KONN_WORD_COUNT * size_of::<u32>();
-pub(crate) const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 // Bound the linear byte-offset prefilter to the CLI's maximum accepted input.
 // Full descriptor decoding happens only after the decoded-magic condition.
 pub(crate) const MAX_KONN_CANDIDATES: usize = 8_000_000;

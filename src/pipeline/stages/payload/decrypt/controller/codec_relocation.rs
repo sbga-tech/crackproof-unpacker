@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR;
 use crate::pipeline::cancellation::CancellationToken;
 use crate::pipeline::outcome::{
     DecryptionDetails, SelectedCodecRelocationController, SelectedController,
@@ -19,7 +20,8 @@ use super::super::{
     merged_payload_block_destination_ranges, payload_block_destination_range,
 };
 use super::shared::{
-    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE,
+    StageDescriptor, add_rva, relative_offset as rva_offset,
 };
 use super::{
     ControllerFinalizer, ControllerProposal,
@@ -32,7 +34,6 @@ const CONTROLLER_METADATA_RELATIVE: u32 = 16;
 const CONTROLLER_METADATA_LENGTH: u32 = 656;
 const CONTROLLER_DIRECTORIES_RELATIVE: u32 = 48;
 const CONTROLLER_DIRECTORIES_LENGTH: usize = 128;
-const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
 pub(crate) struct Probe {
     info: KonnInfo,
     base_image: Vec<u8>,
@@ -183,16 +184,6 @@ fn restore_managed_header_state(image: &mut [u8], source: &BoundPayloadSource<'_
         .context("packed managed entry point is truncated")?;
     write_u32(image, source.pe.entry_rva_offset(), packed_entry)?;
     Ok(())
-}
-
-fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
-    base.checked_add(relative)
-        .with_context(|| format!("{label} RVA overflows"))
-}
-
-fn rva_offset(base: u32, relative: u32, label: &str) -> Result<usize> {
-    usize::try_from(add_rva(base, relative, label)?)
-        .with_context(|| format!("{label} RVA does not fit host address space"))
 }
 
 fn descriptor_at(image: &[u8], base: u32, relative: u32, label: &str) -> Result<StageDescriptor> {

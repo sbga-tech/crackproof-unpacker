@@ -7,7 +7,7 @@ use crate::pipeline::outcome::{
     RootedNativeControllerTerminalProfile, SelectedController, SelectedRootedNativeController,
 };
 use crate::pipeline::stages::payload::nested::{LfsrAlMapCandidate, crc32_table};
-use crate::util::bytes::{checked_u32_range as checked_range, read_u32};
+use crate::util::bytes::read_u32;
 
 use super::super::replay::{AuthenticatedPayloadPlan, PayloadPlanCandidate};
 use super::super::source::BoundPayloadSource;
@@ -17,7 +17,9 @@ use super::codec_relocation::{
     PostStage5Finalizer, replay_exact_post_stage5,
 };
 use super::shared::{
-    self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor, add_rva,
+    checksum_at_rva as checksum, descriptor_at_rva as descriptor, image_range as range,
+    relative_offset as offset, rva_offset,
 };
 use super::{
     codec_discovery::Descriptors,
@@ -84,38 +86,6 @@ pub(crate) struct Finalizer {
     pub(super) layer_program: LfsrAlMapCandidate,
     pub(super) terminal_profile: RootedNativeControllerTerminalProfile,
     pub(super) terminal: PostStage5Finalizer,
-}
-
-fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
-    base.checked_add(relative)
-        .with_context(|| format!("{label} RVA overflows"))
-}
-
-fn offset(base: u32, relative: u32, label: &str) -> Result<usize> {
-    usize::try_from(add_rva(base, relative, label)?)
-        .with_context(|| format!("{label} RVA does not fit usize"))
-}
-fn rva_offset(rva: u32, label: &str) -> Result<usize> {
-    usize::try_from(rva).with_context(|| format!("{label} RVA does not fit usize"))
-}
-
-fn descriptor(image: &[u8], at: u32, label: &str) -> Result<StageDescriptor> {
-    shared::read_stage_descriptor(
-        image,
-        usize::try_from(at).with_context(|| format!("{label} RVA does not fit usize"))?,
-    )
-}
-
-fn range(image: &[u8], start: u32, length: u32, label: &str) -> Result<std::ops::Range<usize>> {
-    checked_range(image.len(), start, length, label)
-}
-
-fn checksum(image: &[u8], at: u32, table: &[u32; 256], label: &str) -> Result<u32> {
-    shared::checksum_descriptor(
-        image,
-        usize::try_from(at).with_context(|| format!("{label} RVA does not fit usize"))?,
-        table,
-    )
 }
 
 fn stage_relative(

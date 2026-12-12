@@ -8,7 +8,7 @@ use super::source::{
     BoundPayloadSource, PayloadStreamProvenance, derive_payload_stream_provenance,
 };
 use super::*;
-use crate::pe::{DataDirectory, Machine, Pe, Section};
+use crate::pe::{DataDirectory, IMAGE_SCN_MEM_EXECUTE, Machine, Pe, Section};
 use crate::pipeline::stages::payload::bootstrap::{
     MAX_OUTER_SOURCE_BYTES, OUTER_ENCRYPTED_PREFIX_RVA_BIAS, PackedBootstrap,
     bootstrap_source_file_range, derive_outer_source,
@@ -25,7 +25,6 @@ use ::aes::Aes256;
 use ::aes::cipher::{Block, BlockEncrypt, KeyInit};
 use libmwemu::{emu32, maps::mem64::Permission};
 const SPARSE_PAGE_SIZE: usize = 0x1000;
-const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 fn lfsr_encode_program(program: &[u8]) -> [u8; MAX_AL_PROGRAM_BYTES] {
     let mut plaintext = [0u8; MAX_AL_PROGRAM_BYTES];
     plaintext[..program.len()].copy_from_slice(program);

@@ -52,6 +52,43 @@ pub(super) fn read_stage_descriptor(data: &[u8], offset: usize) -> Result<StageD
     })
 }
 
+pub(super) fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
+    base.checked_add(relative)
+        .with_context(|| format!("{label} RVA overflows"))
+}
+
+pub(super) fn rva_offset(rva: u32, label: &str) -> Result<usize> {
+    usize::try_from(rva).with_context(|| format!("{label} RVA does not fit host address space"))
+}
+
+pub(super) fn relative_offset(base: u32, relative: u32, label: &str) -> Result<usize> {
+    rva_offset(add_rva(base, relative, label)?, label)
+}
+
+pub(super) fn descriptor_at_rva(image: &[u8], at: u32, label: &str) -> Result<StageDescriptor> {
+    read_stage_descriptor(image, rva_offset(at, label)?)
+        .with_context(|| format!("{label} descriptor exceeds the controller image"))
+}
+
+pub(super) fn checksum_at_rva(
+    image: &[u8],
+    at: u32,
+    table: &[u32; 256],
+    label: &str,
+) -> Result<u32> {
+    checksum_descriptor(image, rva_offset(at, label)?, table)
+        .with_context(|| format!("{label} checksum descriptor is invalid"))
+}
+
+pub(super) fn image_range(
+    image: &[u8],
+    start: u32,
+    length: u32,
+    label: &str,
+) -> Result<Range<usize>> {
+    checked_range(image.len(), start, length, label)
+}
+
 pub(super) fn decode_konn_info(source: &BoundPayloadSource<'_>) -> Result<[u32; 8]> {
     let offset = source.bootstrap.descriptor_file_offset;
     let words = source

@@ -3,7 +3,11 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::pe::{self, DataDirectory, Pe, PointerWidth, Section};
+use crate::pe::{
+    self, DataDirectory, IMAGE_DIRECTORY_ENTRY_DEBUG as DEBUG_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG as LOAD_CONFIG_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_RESOURCE as RESOURCE_DIRECTORY, Pe, PointerWidth, Section,
+};
 use crate::pipeline::stages::imports::{ImportSymbol, LoaderDiscovery};
 
 use super::{
@@ -14,9 +18,6 @@ use super::{
     rva_slice, u32_at, validate_base_relocation_directory, validate_debug_directory,
 };
 
-const DEBUG_DIRECTORY: usize = 6;
-const RESOURCE_DIRECTORY: usize = 2;
-const LOAD_CONFIG_DIRECTORY: usize = 10;
 const IMAGE_DEBUG_DIRECTORY_SIZE: usize = 28;
 const IMAGE_DEBUG_TYPE_POGO: u32 = 13;
 const GCTL_SIGNATURE: &[u8; 4] = b"GCTL";

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::{Span, debug, info, info_span, trace};
 
 use self::outcome::{ImportSource, ImportSummary, OutputArtifactSummary, PeSummary, ProtectorInfo};
-use crate::pe::{Machine, Pe, PeKind};
+use crate::pe::{IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, Machine, Pe, PeKind};
 
 use self::cancellation::{CancellationToken, Cancelled};
 use self::failure::{FailureReason, PipelineFailure};
@@ -29,8 +29,6 @@ pub(crate) mod stages;
 
 #[cfg(test)]
 mod tests;
-
-const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
 
 fn span_for_stage(stage: Stage) -> Span {
     match stage {

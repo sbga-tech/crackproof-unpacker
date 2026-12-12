@@ -6,10 +6,9 @@
 
 use std::ops::Range;
 
-use crate::pe::Pe;
+use crate::pe::{IMAGE_SCN_MEM_EXECUTE, Pe};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
-const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
 fn bytes(data: &[u8], offset: usize, length: usize) -> Result<&[u8]> {
     data.get(offset..offset.checked_add(length).context("CLR range overflow")?)

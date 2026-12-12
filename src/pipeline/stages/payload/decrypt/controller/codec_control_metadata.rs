@@ -16,7 +16,10 @@ use super::codec_relocation::{
     finalize_post_stage5_as_authenticated_image, replay_exact_post_stage5,
 };
 use super::common_codec::{self, Family, LaterStages, LaterStagesInput, Stage3Literal};
-use super::shared::{self, KonnInfo, StageDescriptor};
+use super::shared::{
+    self, KonnInfo, StageDescriptor, add_rva, checksum_at_rva as checksum_at,
+    descriptor_at_rva as descriptor_at, rva_offset,
+};
 use super::{ControllerFinalizer, ControllerProposal, root_header};
 
 const ROOT_CONTROL_LENGTH: usize = 0xc8;
@@ -64,25 +67,6 @@ pub(crate) struct Finalizer {
     pub(super) layer_raw_aes_key: [u8; 32],
     pub(super) layer_program: LfsrAlMapCandidate,
     pub(super) terminal: PostStage5Finalizer,
-}
-
-fn add_rva(base: u32, relative: u32, label: &str) -> Result<u32> {
-    base.checked_add(relative)
-        .with_context(|| format!("{label} RVA overflows"))
-}
-
-fn rva_offset(rva: u32, label: &str) -> Result<usize> {
-    usize::try_from(rva).with_context(|| format!("{label} RVA does not fit host address space"))
-}
-
-fn descriptor_at(image: &[u8], rva: u32, label: &str) -> Result<StageDescriptor> {
-    shared::read_stage_descriptor(image, rva_offset(rva, label)?)
-        .with_context(|| format!("{label} descriptor exceeds the controller image"))
-}
-
-fn checksum_at(image: &[u8], rva: u32, table: &[u32; 256], label: &str) -> Result<u32> {
-    shared::checksum_descriptor(image, rva_offset(rva, label)?, table)
-        .with_context(|| format!("{label} checksum descriptor is invalid"))
 }
 
 fn checked_source_dword_stage(image: &[u8], rva: u32, label: &str) -> Result<StageDescriptor> {

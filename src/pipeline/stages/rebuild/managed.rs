@@ -2,19 +2,21 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::pe::{self, DataDirectory, Machine, Pe, pe_checksum};
+use crate::pe::{
+    self, DataDirectory, IMAGE_DIRECTORY_ENTRY_BASERELOC as BASE_RELOCATION_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR as COR20_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_DEBUG as DEBUG_DIRECTORY, IMAGE_DIRECTORY_ENTRY_IAT as IAT_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_IMPORT as IMPORT_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_RESOURCE as RESOURCE_DIRECTORY, IMAGE_SCN_CNT_CODE,
+    IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA, Machine, Pe,
+    SECTION_HEADER_SIZE, pe_checksum,
+};
 use crate::pipeline::outcome::{GeneratedSemanticClrContainer, ManagedSemanticClrSource};
 use crate::pipeline::stages::imports::LoaderDiscovery;
 use crate::pipeline::stages::startup::ManagedKind;
 
 const FILE_ALIGNMENT: u32 = 0x200;
 const DIRECTORY_COUNT: usize = 16;
-const COR20_DIRECTORY: usize = 14;
-const RESOURCE_DIRECTORY: usize = 2;
-const DEBUG_DIRECTORY: usize = 6;
-const IMPORT_DIRECTORY: usize = 1;
-const BASE_RELOCATION_DIRECTORY: usize = 5;
-const IAT_DIRECTORY: usize = 12;
 const COR20_MIN_SIZE: u32 = 72;
 const COMIMAGE_FLAGS_ILONLY: u32 = 0x0000_0001;
 const COMIMAGE_FLAGS_NATIVE_ENTRYPOINT: u32 = 0x0000_0010;
@@ -23,10 +25,6 @@ const PE_OFFSET: usize = 0x80;
 const OPTIONAL_OFFSET: usize = PE_OFFSET + 4 + 20;
 const PE32_OPTIONAL_HEADER_SIZE: usize = 0xe0;
 const PE32_PLUS_OPTIONAL_HEADER_SIZE: usize = 0xf0;
-const SECTION_HEADER_SIZE: usize = 40;
-const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
-const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
-const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMPORT_CHARACTERISTICS: u32 = 0xc000_0040;
 const STUB_CHARACTERISTICS: u32 = 0x6000_0020;
 const RELOC_CHARACTERISTICS: u32 = 0x4200_0040;

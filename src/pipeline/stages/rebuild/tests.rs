@@ -1,5 +1,8 @@
 use super::*;
-use crate::pe::{Machine, Section};
+use crate::pe::{
+    IMAGE_DIRECTORY_ENTRY_RESOURCE as RESOURCE_DIRECTORY,
+    IMAGE_DIRECTORY_ENTRY_TLS as TLS_DIRECTORY, Machine, Section,
+};
 use crate::pipeline::stages::startup::AMD64_RUNTIME_FUNCTION_LEN;
 
 fn test_pe() -> Pe {
