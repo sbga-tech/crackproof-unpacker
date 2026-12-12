@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 
 use crate::pe::Pe;
 
@@ -354,8 +355,8 @@ pub(super) fn discover_imports_in_image(mapped: &[u8], pe: &Pe) -> Result<Loader
         pointer_width: pe.pointer_width(),
     };
     let mut budget = DiscoveryBudget::default();
-    let mut candidates = Vec::new();
-
+    const CHUNK_BYTES: u32 = 256 * 1024;
+    let mut chunks = Vec::new();
     for section in &pe.sections {
         let section_range = section
             .virtual_range()
@@ -374,48 +375,64 @@ pub(super) fn discover_imports_in_image(mapped: &[u8], pe: &Pe) -> Result<Loader
         if first_rva > last_start_rva {
             continue;
         }
-        let mut table_rva = first_rva;
-        loop {
-            budget.scanned_descriptor_start()?;
-            let Some(descriptor_start) = usize::try_from(table_rva).ok() else {
+        let count = usize::try_from((last_start_rva - first_rva) / DESCRIPTOR_ALIGNMENT)? + 1;
+        budget.add_scanned_descriptor_starts(count)?;
+        let mut cursor = first_rva;
+        while cursor <= last_start_rva {
+            let end = cursor
+                .saturating_add(CHUNK_BYTES - DESCRIPTOR_ALIGNMENT)
+                .min(last_start_rva);
+            chunks.push(cursor..=end);
+            let Some(next) = end.checked_add(DESCRIPTOR_ALIGNMENT) else {
                 break;
             };
-            let Some(descriptor_end) = descriptor_start.checked_add(DESCRIPTOR_SIZE) else {
-                break;
-            };
-            let Some(descriptor) = mapped.get(descriptor_start..descriptor_end) else {
-                break;
-            };
-            if descriptor.iter().all(|byte| *byte == 0) {
-                if table_rva == last_start_rva {
-                    break;
-                }
-                let Some(next_rva) = table_rva.checked_add(DESCRIPTOR_ALIGNMENT) else {
-                    break;
-                };
-                if next_rva > last_start_rva {
-                    break;
-                }
-                table_rva = next_rva;
-                continue;
-            }
-            if let Some(candidate) = parse_candidate(&image, table_rva, &mut budget)? {
-                budget.valid_candidate()?;
-                candidates.push(candidate);
-            }
-            if table_rva == last_start_rva {
-                break;
-            }
-            let Some(next_rva) = table_rva.checked_add(DESCRIPTOR_ALIGNMENT) else {
-                break;
-            };
-            if next_rva > last_start_rva {
-                break;
-            }
-            table_rva = next_rva;
+            cursor = next;
         }
     }
-
+    let size_of_image = pe.size_of_image;
+    let cell_size = pointer_size_rva(image.pointer_width);
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<(Vec<Candidate>, DiscoveryBudget)> {
+            let mut local_budget = DiscoveryBudget::default();
+            let mut local = Vec::new();
+            let mut table_rva = *chunk.start();
+            let last = *chunk.end();
+            loop {
+                let at = table_rva as usize;
+                let descriptor = &mapped[at..at + DESCRIPTOR_SIZE];
+                let source_rva = u32::from_le_bytes(descriptor[..4].try_into().unwrap());
+                let timestamp = u32::from_le_bytes(descriptor[4..8].try_into().unwrap());
+                let forwarder = u32::from_le_bytes(descriptor[8..12].try_into().unwrap());
+                let name_rva = u32::from_le_bytes(descriptor[12..16].try_into().unwrap());
+                let destination_rva = u32::from_le_bytes(descriptor[16..20].try_into().unwrap());
+                if timestamp == 0
+                    && forwarder == 0
+                    && source_rva != 0
+                    && name_rva != 0
+                    && destination_rva != 0
+                    && source_rva.is_multiple_of(cell_size)
+                    && source_rva < size_of_image
+                    && name_rva < size_of_image
+                    && destination_rva < size_of_image
+                    && let Some(candidate) = parse_candidate(&image, table_rva, &mut local_budget)?
+                {
+                    local_budget.valid_candidate()?;
+                    local.push(candidate);
+                }
+                if table_rva == last {
+                    break;
+                }
+                table_rva += DESCRIPTOR_ALIGNMENT;
+            }
+            Ok((local, local_budget))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut candidates = Vec::new();
+    for (chunk_candidates, chunk_budget) in per_chunk {
+        budget.merge(&chunk_budget)?;
+        candidates.extend(chunk_candidates);
+    }
     let maximal_len = candidates
         .iter()
         .map(|candidate| candidate.modules.len())

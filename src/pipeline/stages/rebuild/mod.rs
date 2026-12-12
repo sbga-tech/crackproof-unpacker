@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 
 use crate::pe::{self, DataDirectory, Pe, PointerWidth};
 use crate::pipeline::outcome::SourceDefect;
@@ -3157,30 +3158,77 @@ fn validate_clr_directory(mapped: &[u8], pe: &Pe, directory: DataDirectory) -> R
     Ok(())
 }
 
-fn scan_import_candidates(mapped: &[u8], pe: &Pe) -> Result<Vec<ImportCandidate>> {
-    let mut candidates = Vec::new();
+fn scan_chunks(ranges: &[Range<u32>], item_size: u32, label: &str) -> Result<Vec<Range<u32>>> {
+    const CHUNK_BYTES: u32 = 256 * 1024;
     let mut starts = 0usize;
-    let mut budget = ScanBudget::default();
-    for range in scan_ranges(pe)? {
-        for rva in (range.start
-            ..range
-                .end
-                .saturating_sub(IMAGE_IMPORT_DESCRIPTOR_SIZE as u32))
-            .step_by(4)
-        {
-            starts += 1;
-            ensure!(
-                starts <= MAX_SCAN_STARTS,
-                "import scan start budget exceeded"
-            );
-            if let Some(candidate) = parse_import_candidate(mapped, pe, rva, &mut budget)? {
-                ensure!(
-                    candidates.len() < MAX_SCAN_CANDIDATES,
-                    "import scan candidate budget exceeded"
-                );
-                candidates.push(candidate);
-            }
+    let mut chunks = Vec::new();
+    for range in ranges {
+        let end = range.end.saturating_sub(item_size);
+        if end <= range.start {
+            continue;
         }
+        let count = usize::try_from(end - range.start)?.div_ceil(4);
+        starts = starts
+            .checked_add(count)
+            .with_context(|| format!("{label} scan counter overflows"))?;
+        ensure!(
+            starts <= MAX_SCAN_STARTS,
+            "{label} scan start budget exceeded"
+        );
+        let mut cursor = range.start;
+        while cursor < end {
+            let next = cursor.saturating_add(CHUNK_BYTES).min(end);
+            chunks.push(cursor..next);
+            cursor = next;
+        }
+    }
+    Ok(chunks)
+}
+
+fn scan_import_candidates(mapped: &[u8], pe: &Pe) -> Result<Vec<ImportCandidate>> {
+    let ranges = scan_ranges(pe)?;
+    let chunks = scan_chunks(&ranges, IMAGE_IMPORT_DESCRIPTOR_SIZE as u32, "import")?;
+    let size_of_image = pe.size_of_image;
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<(Vec<ImportCandidate>, usize)> {
+            let mut local = Vec::new();
+            let mut budget = ScanBudget::default();
+            for rva in (chunk.start..chunk.end).step_by(4) {
+                let at = rva as usize;
+                let descriptor = &mapped[at..at + IMAGE_IMPORT_DESCRIPTOR_SIZE];
+                let original = u32::from_le_bytes(descriptor[..4].try_into().unwrap());
+                let name_rva = u32::from_le_bytes(descriptor[12..16].try_into().unwrap());
+                let first_thunk = u32::from_le_bytes(descriptor[16..20].try_into().unwrap());
+                if name_rva == 0
+                    || first_thunk == 0
+                    || !first_thunk.is_multiple_of(4)
+                    || name_rva >= size_of_image
+                    || first_thunk >= size_of_image
+                    || original >= size_of_image
+                {
+                    continue;
+                }
+                if let Some(candidate) = parse_import_candidate(mapped, pe, rva, &mut budget)? {
+                    ensure!(
+                        local.len() < MAX_SCAN_CANDIDATES,
+                        "import scan candidate budget exceeded"
+                    );
+                    local.push(candidate);
+                }
+            }
+            Ok((local, budget.nested_work))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut candidates = Vec::new();
+    let mut budget = ScanBudget::default();
+    for (chunk_candidates, nested_work) in per_chunk {
+        budget.consume(nested_work)?;
+        ensure!(
+            candidates.len() + chunk_candidates.len() <= MAX_SCAN_CANDIDATES,
+            "import scan candidate budget exceeded"
+        );
+        candidates.extend(chunk_candidates);
     }
     Ok(candidates)
 }
@@ -3381,27 +3429,57 @@ fn parse_thunks(
 }
 
 fn scan_export(mapped: &[u8], pe: &Pe) -> Result<Option<ExportCandidate>> {
-    let mut candidates = Vec::new();
-    let mut starts = 0usize;
-    for range in scan_ranges(pe)? {
-        for rva in
-            (range.start..range.end.saturating_sub(IMAGE_EXPORT_DIRECTORY_SIZE as u32)).step_by(4)
-        {
-            starts = starts
-                .checked_add(1)
-                .context("export scan counter overflows")?;
-            ensure!(
-                starts <= MAX_SCAN_STARTS,
-                "export scan start budget exceeded"
-            );
-            if let Some(candidate) = parse_export_candidate(mapped, pe, rva)? {
-                ensure!(
-                    candidates.len() < MAX_SCAN_CANDIDATES,
-                    "export scan candidate budget exceeded"
-                );
-                candidates.push(candidate);
+    let ranges = scan_ranges(pe)?;
+    let chunks = scan_chunks(&ranges, IMAGE_EXPORT_DIRECTORY_SIZE as u32, "export")?;
+    let size_of_image = pe.size_of_image;
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<ExportCandidate>> {
+            let mut local = Vec::new();
+            for rva in (chunk.start..chunk.end).step_by(4) {
+                let at = rva as usize;
+                let header = &mapped[at..at + IMAGE_EXPORT_DIRECTORY_SIZE];
+                let name_rva = u32::from_le_bytes(header[12..16].try_into().unwrap());
+                let base = u32::from_le_bytes(header[16..20].try_into().unwrap());
+                let functions = u32::from_le_bytes(header[20..24].try_into().unwrap());
+                let names = u32::from_le_bytes(header[24..28].try_into().unwrap());
+                let eat = u32::from_le_bytes(header[28..32].try_into().unwrap());
+                let npt = u32::from_le_bytes(header[32..36].try_into().unwrap());
+                let ordinals = u32::from_le_bytes(header[36..40].try_into().unwrap());
+                if base == 0
+                    || functions == 0
+                    || functions as usize > MAX_EXPORT_ENTRIES
+                    || names > functions
+                    || name_rva == 0
+                    || name_rva >= size_of_image
+                    || eat == 0
+                    || eat >= size_of_image
+                    || (names != 0
+                        && (npt == 0
+                            || npt >= size_of_image
+                            || ordinals == 0
+                            || ordinals >= size_of_image))
+                {
+                    continue;
+                }
+                if let Some(candidate) = parse_export_candidate(mapped, pe, rva)? {
+                    ensure!(
+                        local.len() < MAX_SCAN_CANDIDATES,
+                        "export scan candidate budget exceeded"
+                    );
+                    local.push(candidate);
+                }
             }
-        }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut candidates = Vec::new();
+    for chunk_candidates in per_chunk {
+        ensure!(
+            candidates.len() + chunk_candidates.len() <= MAX_SCAN_CANDIDATES,
+            "export scan candidate budget exceeded"
+        );
+        candidates.extend(chunk_candidates);
     }
     candidates.sort_by_key(|candidate| candidate.rva);
     candidates.dedup();

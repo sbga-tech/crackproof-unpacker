@@ -191,6 +191,7 @@ impl DiscoveryBudget {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn scanned_descriptor_start(&mut self) -> Result<()> {
         Self::consume(
             &mut self.scanned_descriptor_starts,
@@ -239,6 +240,56 @@ impl DiscoveryBudget {
             "encoded loader import metadata budget of {MAX_REFERENCED_METADATA_BYTES} bytes exceeded"
         );
         Ok(())
+    }
+
+    pub(super) fn add_scanned_descriptor_starts(&mut self, count: usize) -> Result<()> {
+        self.scanned_descriptor_starts = self
+            .scanned_descriptor_starts
+            .checked_add(count)
+            .context("encoded loader import scan budget counter overflow")?;
+        ensure!(
+            self.scanned_descriptor_starts <= MAX_SCANNED_DESCRIPTOR_STARTS,
+            "encoded loader import scan budget of {MAX_SCANNED_DESCRIPTOR_STARTS} exceeded"
+        );
+        Ok(())
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) -> Result<()> {
+        for (acc, delta, maximum, kind) in [
+            (
+                &mut self.parsed_descriptors,
+                other.parsed_descriptors,
+                MAX_PARSED_DESCRIPTORS,
+                "descriptor",
+            ),
+            (
+                &mut self.parsed_functions,
+                other.parsed_functions,
+                MAX_PARSED_FUNCTIONS,
+                "function",
+            ),
+            (
+                &mut self.valid_candidates,
+                other.valid_candidates,
+                MAX_VALID_CANDIDATES,
+                "candidate",
+            ),
+            (
+                &mut self.attempted_loader_string_bytes,
+                other.attempted_loader_string_bytes,
+                MAX_ATTEMPTED_LOADER_STRING_BYTES,
+                "loader string byte",
+            ),
+        ] {
+            *acc = acc
+                .checked_add(delta)
+                .with_context(|| format!("encoded loader import {kind} budget counter overflow"))?;
+            ensure!(
+                *acc <= maximum,
+                "encoded loader import {kind} budget of {maximum} exceeded"
+            );
+        }
+        self.referenced_metadata(other.referenced_metadata_bytes)
     }
 }
 
