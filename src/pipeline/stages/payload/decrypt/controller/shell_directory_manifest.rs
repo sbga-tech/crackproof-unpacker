@@ -21,11 +21,12 @@ use super::super::{
     merged_payload_block_destination_ranges, payload_block_destination_range,
 };
 use super::shared::{
-    MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor, advance_key,
+    MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor, advance_key,
     checksum_descriptor, copy_stage_list, decode_konn_info as decode_info,
     decrypt_rotating_dword_descriptor as decrypt_dword_descriptor, decrypt_stage,
-    exact_lfsr_al_map, extract_metadata, materialize_konn_bootstrap as materialize_bootstrap,
-    packed_rva_range, read_stage_descriptor as descriptor, recover_aes_context as recover_aes,
+    exact_lfsr_al_map, extract_metadata, is_header_span_list,
+    materialize_konn_bootstrap as materialize_bootstrap, packed_rva_range,
+    read_stage_descriptor as descriptor, recover_aes_context as recover_aes,
     restore_common_mapped_header, snapshot_decoder_table, transform_shift2_range,
     transform_shift3_descriptor,
 };
@@ -39,13 +40,9 @@ const CHECKSUM_BASE_RELATIVE: u32 = 0x96c;
 const DESCRIPTOR_BASE_RELATIVE: u32 = 0xa9c;
 const CODEC_ASSET_TABLE_BACK: usize = 0x58;
 const PAYLOAD_MANIFEST_DESCRIPTOR_RELATIVE: usize = 0xc0;
-const TERMINAL_CONFIG_MAGIC: u32 = 0x7679;
-const MAX_FILE_REPLAY_WORK: usize = 512 << 20;
-const MAX_ZERO_FILL_BYTES: usize = 512 << 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ManifestProfile {
-    Direct,
     Compact,
     LegacyExecutable,
     Dll1874,
@@ -55,7 +52,6 @@ enum ManifestProfile {
 impl ManifestProfile {
     const fn shell_table_from_root(self) -> u32 {
         match self {
-            Self::Direct => 0x1670,
             Self::Compact => 0x1590,
             Self::LegacyExecutable => 0x1640,
             Self::Dll1874 => 0x1200,
@@ -65,7 +61,7 @@ impl ManifestProfile {
 
     const fn controller_layout_shift(self) -> u32 {
         match self {
-            Self::Direct | Self::Dll1898 => 0x10,
+            Self::Dll1898 => 0x10,
             Self::Compact => 0x28,
             Self::LegacyExecutable | Self::Dll1874 => 0,
         }
@@ -73,14 +69,13 @@ impl ManifestProfile {
 
     const fn codec_operation_relative(self) -> u32 {
         match self {
-            Self::Direct | Self::Dll1898 => 0x15e0,
+            Self::Dll1898 => 0x15e0,
             Self::Compact | Self::LegacyExecutable | Self::Dll1874 => 0x13d8,
         }
     }
 
     const fn byte_map_layer_length(self) -> u32 {
         match self {
-            Self::Direct => 0xad0,
             Self::Compact => 0xf70,
             Self::LegacyExecutable => 0xa90,
             Self::Dll1874 => 0x978,
@@ -90,7 +85,6 @@ impl ManifestProfile {
 
     const fn byte_map_program_relative(self) -> u32 {
         match self {
-            Self::Direct => 0xa70,
             Self::Compact => 0xf00,
             Self::LegacyExecutable => 0xa30,
             Self::Dll1874 => 0x918,
@@ -104,7 +98,6 @@ impl ManifestProfile {
 
     const fn payload_manifest_key_relative(self) -> u32 {
         match self {
-            Self::Direct => 0xa00,
             Self::Compact => 0xe20,
             Self::LegacyExecutable => 0x9c0,
             Self::Dll1874 | Self::Dll1898 => self.byte_map_program_relative() - 0x38,
@@ -113,7 +106,6 @@ impl ManifestProfile {
 
     const fn payload_manifest_length(self) -> u32 {
         match self {
-            Self::Direct => 0x42a0,
             Self::Compact => 0x4fc0,
             Self::LegacyExecutable => 0x42c0,
             Self::Dll1874 => 0x2484,
@@ -123,7 +115,6 @@ impl ManifestProfile {
 
     const fn file_program_relative(self) -> u32 {
         match self {
-            Self::Direct => 0x40dc,
             Self::Compact => 0x4de0,
             Self::LegacyExecutable => 0x408c,
             Self::Dll1874 => 0x23a8,
@@ -137,7 +128,6 @@ impl ManifestProfile {
 
     const fn manifest_config_relative(self) -> u32 {
         match self {
-            Self::Direct => 0x3c48,
             Self::Compact => 0x48b8,
             Self::LegacyExecutable => 0x3c38,
             Self::Dll1874 => 0x21a0,
@@ -147,7 +137,6 @@ impl ManifestProfile {
 
     fn list_layouts(self) -> &'static [(u32, u32, u32)] {
         match self {
-            Self::Direct => &[(0x210, 0x20, 0x350)],
             Self::Compact => &[(0x1a0, 0x20, 0x270)],
             Self::LegacyExecutable => &[
                 (0x1c0, 0x20, 0x2b0),
@@ -166,27 +155,12 @@ impl ManifestProfile {
         );
         let shell_length = read_u32(image, table + 0x8c)?;
         let mode = read_u32(image, table + 0x4c)?;
-        let controls = (
-            read_u32(image, table + 0x58)?,
-            read_u32(image, table + 0x60)?,
-            read_u32(image, table + 0x68)?,
-        );
         match self {
-            Self::Direct => {
-                ensure!(
-                    shell_length == 0x1cf0
-                        && matches!(
-                            (mode, controls),
-                            (0x0001_0000, (0x178, 0x1d4, 0x218))
-                                | (0x0003_0000, (0x180, 0x1dc, 0x220))
-                        ),
-                    "rooted PE32 shell has a neighboring controller dispatch"
-                );
-            }
             Self::Compact => {
                 ensure!(
                     shell_length == 0x1c04
-                        && (mode, controls) == (0x0000_6000, (0x128, 0x184, 0x1c8)),
+                        && mode == 0x0000_6000
+                        && is_header_span_list(image, table + 0x58)?,
                     "rooted compact PE32 shell has the wrong dispatch geometry"
                 );
             }
@@ -313,7 +287,6 @@ fn rooted_shell_table(image: &[u8], info: &[u32; 8]) -> Result<Option<(ManifestP
 
     let mut selected = None;
     for profile in [
-        ManifestProfile::Direct,
         ManifestProfile::Compact,
         ManifestProfile::LegacyExecutable,
         ManifestProfile::Dll1874,
@@ -378,12 +351,6 @@ fn rooted_manifest_layout(
         0x50,
         "rooted payload-manifest configuration",
     )?;
-    if profile == ManifestProfile::Direct {
-        ensure!(
-            read_u32(image, config)? == TERMINAL_CONFIG_MAGIC,
-            "rooted payload-manifest terminal marker is invalid"
-        );
-    }
 
     let file_checksums_rva = read_u32(image, config + 0x30)?;
     let file_checksums_size = read_u32(image, config + 0x34)?;
@@ -485,7 +452,7 @@ fn parse_zero_ranges(
             .checked_add(range.len())
             .context("rooted zero-fill byte count overflows")?;
         ensure!(
-            total <= MAX_ZERO_FILL_BYTES,
+            total <= MAX_REPLAY_WORK,
             "rooted zero-fill list exceeds byte budget"
         );
         ranges.push(range);
@@ -554,7 +521,7 @@ fn parse_payload_blocks(
             .and_then(|value| value.checked_add(record.destination_length as usize))
             .context("rooted payload-block replay work overflows")?;
         ensure!(
-            replay_work <= MAX_FILE_REPLAY_WORK,
+            replay_work <= MAX_REPLAY_WORK,
             "rooted payload-block replay exceeds byte budget"
         );
         blocks.push(PayloadBlock {
@@ -633,17 +600,17 @@ fn finalize_header(
     metadata_directories: &[u8; 128],
 ) -> Result<()> {
     restore_common_mapped_header(image, source, metadata_entry, metadata_directories)?;
-    let directory_offset = source.pe.data_directory_table_offset;
-    let tls_rva = read_u32(image, directory_offset + 9 * 8)?;
-    let tls_size = read_u32(image, directory_offset + 9 * 8 + 4)?;
+    let tls = super::root_header::directory_slot(source, super::root_header::TLS);
+    let tls_rva = read_u32(image, tls)?;
+    let tls_size = read_u32(image, tls + 4)?;
     if tls_rva != 0
         && !restore_tls_from_stub(image, source.packed, source.pe, tls_rva, tls_size)?
         && checked_range(image.len(), tls_rva, 24, "TLS directory")?
             .into_iter()
             .all(|offset| image[offset] == 0)
     {
-        write_u32(image, directory_offset + 9 * 8, 0)?;
-        write_u32(image, directory_offset + 9 * 8 + 4, 0)?;
+        write_u32(image, tls, 0)?;
+        write_u32(image, tls + 4, 0)?;
     }
     Ok(())
 }
@@ -684,22 +651,7 @@ pub(super) fn recover(
         profile,
     } = probe;
     let crc_table = crc32_table();
-    let pe_header = source
-        .pe
-        .opt
-        .checked_sub(24)
-        .context("PE header offset underflows")?;
-
-    let import_rva = read_u32(&image, table + 0xbc)?;
-    let resource_rva = read_u32(&image, table + 0xc8)?;
-    let resource_size = read_u32(&image, table + 0xcc)?;
-    write_u32(&mut image, pe_header + 0x80, import_rva)?;
-    write_u32(&mut image, pe_header + 0x88, resource_rva)?;
-    write_u32(&mut image, pe_header + 0x8c, resource_size)?;
-    write_u32(&mut image, pe_header + 0xa0, 0)?;
-    write_u32(&mut image, pe_header + 0xa4, 0)?;
-    write_u32(&mut image, pe_header + 0xb0, 0)?;
-    write_u32(&mut image, pe_header + 0xb4, 0)?;
+    super::root_header::prepare_pe32(&mut image, source, table, true)?;
 
     let header_checksum = rooted_header_checksum(&image, table, &crc_table, cancellation)?;
     let bootstrap_checksum = checksum_descriptor(&image, table + 0xa8, &crc_table)?;
@@ -1127,16 +1079,6 @@ mod tests {
         let image = vec![0; 0x2000];
 
         assert_eq!(rooted_shell_table(&image, &info_words()).unwrap(), None);
-    }
-
-    #[test]
-    fn rooted_shell_table_rejects_a_malformed_direct_profile_after_marker_match() {
-        let mut image = vec![0; 0x2000];
-        let table =
-            usize::try_from(ROOT + ManifestProfile::Direct.shell_table_from_root()).unwrap();
-        write_u32(&mut image, table + 0x88, ROOT).unwrap();
-
-        assert!(rooted_shell_table(&image, &info_words()).is_err());
     }
 
     #[test]

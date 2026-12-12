@@ -8,10 +8,8 @@ use crate::pipeline::outcome::{
     RootedNativeControllerGraphNode, RootedNativeControllerNodeKind, SelectedController,
     SelectedRootedNativeController,
 };
-use crate::pipeline::stages::payload::nested::{
-    LfsrAlMapCandidate, MAX_AL_PROGRAM_BYTES, crc32_table,
-};
-use crate::util::bytes::{checked_u32_range as checked_range, read_u32, write_u32};
+use crate::pipeline::stages::payload::nested::{LfsrAlMapCandidate, crc32_table};
+use crate::util::bytes::{checked_u32_range as checked_range, read_u32};
 
 use super::super::replay::{
     AuthenticatedPayloadPlan, PayloadMaterializationPlan, PayloadPlanCandidate,
@@ -21,10 +19,11 @@ use super::super::source::BoundPayloadSource;
 use super::super::{DecoderCandidate, DecryptedImage, PayloadBlock, PayloadBlockTable};
 use super::codec_relocation::{PostStage5Finalizer, finalize_post_stage5_as_authenticated_image};
 use super::shared::{
-    MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, advance_key, checksum_descriptor,
-    copy_stage_list, decode_konn_info, decrypt_rotating_dword_descriptor, decrypt_stage,
-    extract_metadata, materialize_konn_bootstrap, read_stage_descriptor, recover_aes_context,
-    snapshot_decoder_table, transform_shift2_range, transform_shift3_descriptor,
+    AL_PROGRAM_WINDOW_LENGTH, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE,
+    advance_key, checksum_descriptor, copy_stage_list, decode_konn_info,
+    decrypt_rotating_dword_descriptor, decrypt_stage, extract_metadata, is_header_span_list,
+    materialize_konn_bootstrap, read_stage_descriptor, recover_aes_context, snapshot_decoder_table,
+    transform_shift2_range, transform_shift3_descriptor,
 };
 
 const CONTROLLER_DIRECTORY_BASE_LENGTH: u32 = 0xbc0;
@@ -42,18 +41,10 @@ const TERMINAL_CONFIG_MAGIC: u32 = 0x7679;
 const SEVENTH_LAYER_PROGRAM_FROM_END: u32 = 0x60;
 const SEVENTH_LAYER_PROGRAM_WINDOW_LENGTH: u32 = SEVENTH_LAYER_PROGRAM_FROM_END;
 const TERMINAL_FILE_PROGRAM_RELATIVE: u32 = 0x40dc;
-const TERMINAL_FILE_PROGRAM_WINDOW_LENGTH: u32 = MAX_AL_PROGRAM_BYTES as u32;
 const MAX_CONTROLLER_BLOCKS: usize = 1 << 20;
-const MAX_CONTROLLER_REPLAY_WORK: usize = 512 << 20;
 
 const SHELL_TABLE_FROM_ROOT: u32 = 0x1670;
-const ROOTED_RECORD_MODE: u32 = 0x0001_0000;
 
-// The dispatch's first two embedded control records are local table offsets.
-// They distinguish this controller's producer graph from the later manifest
-// controller before either graph can propose a payload plan.
-const ROOTED_CONTROL_RECORD_WORDS: [(usize, u32); 3] =
-    [(0x58, 0x150), (0x60, 0x1ac), (0x68, 0x1f0)];
 /// Structurally rooted state retained between recognition and replay.
 pub(crate) struct Probe {
     info_words: [u32; 8],
@@ -115,15 +106,13 @@ fn rooted_shell_table(image: &[u8], info: &[u32; 8]) -> Result<Option<usize>> {
 
     let shell_length = read_u32(image, marker + 4)?;
     ensure!(
-        read_u32(image, table + 0x4c)? == ROOTED_RECORD_MODE,
+        matches!(read_u32(image, table + 0x4c)?, 0x0001_0000 | 0x0003_0000),
         "native PE32 rooted shell uses a different record-sequencing mode"
     );
-    for (offset, expected) in ROOTED_CONTROL_RECORD_WORDS {
-        ensure!(
-            read_u32(image, table + offset)? == expected,
-            "native PE32 rooted shell control-record geometry does not match this family"
-        );
-    }
+    ensure!(
+        is_header_span_list(image, table + 0x58)?,
+        "native PE32 rooted shell control-record geometry does not name the PE header"
+    );
     ensure!(
         (0x1001..0x10_0000).contains(&shell_length),
         "native PE32 rooted shell length is invalid"
@@ -257,7 +246,7 @@ fn parse_zero_records(
             .checked_add(range.len())
             .context("rooted zero-fill byte count overflows")?;
         ensure!(
-            total <= MAX_CONTROLLER_REPLAY_WORK,
+            total <= MAX_REPLAY_WORK,
             "rooted zero-fill list exceeds byte budget"
         );
         let end = record
@@ -375,7 +364,7 @@ fn parse_rooted_blocks(
             })
             .context("rooted payload replay work overflows")?;
         ensure!(
-            work <= MAX_CONTROLLER_REPLAY_WORK,
+            work <= MAX_REPLAY_WORK,
             "rooted payload replay exceeds byte budget"
         );
         blocks.push(PayloadBlock {
@@ -424,19 +413,7 @@ pub(super) fn recover(
     // evidence replay; terminal records do not own output teardown.
     let payload_base_image = materialize_payload_base(source)?;
     let crc_table = crc32_table();
-    let pe_header = source
-        .pe
-        .opt
-        .checked_sub(24)
-        .context("PE header offset underflows")?;
-    let import_rva = read_u32(&base_image, shell_table + 0xbc)?;
-    let resource_rva = read_u32(&base_image, shell_table + 0xc8)?;
-    let resource_size = read_u32(&base_image, shell_table + 0xcc)?;
-    write_u32(&mut base_image, pe_header + 0x80, import_rva)?;
-    write_u32(&mut base_image, pe_header + 0x88, resource_rva)?;
-    write_u32(&mut base_image, pe_header + 0x8c, resource_size)?;
-    write_u32(&mut base_image, pe_header + 0xb0, 0)?;
-    write_u32(&mut base_image, pe_header + 0xb4, 0)?;
+    super::root_header::prepare_pe32(&mut base_image, source, shell_table, false)?;
 
     let bootstrap_checksum = checksum_descriptor(&base_image, shell_table + 0xa8, &crc_table)?;
     let controller_literal = read_u32(&base_image, shell_table + 0x40)?;
@@ -633,8 +610,7 @@ pub(super) fn recover(
     let eighth_descriptor = unshifted_descriptor_base + EIGHTH_DESCRIPTOR_RELATIVE as usize;
     let eighth = read_stage_descriptor(&base_image, eighth_descriptor)?;
     ensure!(
-        eighth.destination_length
-            >= TERMINAL_FILE_PROGRAM_RELATIVE + TERMINAL_FILE_PROGRAM_WINDOW_LENGTH,
+        eighth.destination_length >= TERMINAL_FILE_PROGRAM_RELATIVE + AL_PROGRAM_WINDOW_LENGTH,
         "native PE32 terminal controller is too short"
     );
     ensure!(
@@ -690,7 +666,7 @@ pub(super) fn recover(
     let file_program = super::shared::exact_lfsr_al_map(
         &base_image,
         file_program_rva,
-        TERMINAL_FILE_PROGRAM_WINDOW_LENGTH,
+        AL_PROGRAM_WINDOW_LENGTH,
         "native PE32 terminal file byte-map program",
     )?;
     ensure!(
@@ -887,6 +863,7 @@ pub(super) fn finalize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::bytes::write_u32;
 
     const ROOT: u32 = 0x100;
 

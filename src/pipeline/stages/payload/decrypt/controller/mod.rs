@@ -8,6 +8,7 @@ mod codec_operation_dispatch;
 mod codec_relocation;
 mod image_base_metadata_binding;
 mod payload_checksum_manifest;
+mod root_header;
 mod shared;
 mod shell_directory_manifest;
 mod state_asset_selection;
