@@ -8,9 +8,9 @@ use crate::pipeline::outcome::{
     SelectedRootedNativeController,
 };
 use crate::pipeline::stages::payload::nested::{
-    LfsrAlMapCandidate, MAX_AL_PROGRAM_BYTES, crackproof_checksum, crc32_table,
+    LfsrAlMapCandidate, crackproof_checksum, crc32_table,
 };
-use crate::util::bytes::{checked_u32_range as checked_range, read_u16, read_u32, write_u32};
+use crate::util::bytes::{checked_u32_range as checked_range, read_u16, read_u32};
 
 use super::super::replay::{
     AuthenticatedPayloadPlan, PayloadMaterializationPlan, PayloadPlanCandidate,
@@ -22,7 +22,8 @@ use super::codec_relocation::{
     HeaderMetadata, PostStage5Finalizer, finalize_post_stage5, prefill_managed_section,
 };
 use super::shared::{
-    self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, AL_PROGRAM_WINDOW_LENGTH, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES,
+    STAGE_DESCRIPTOR_SIZE, StageDescriptor,
 };
 
 // These slots are relative to the KONN-rooted controller graph. They are family
@@ -63,7 +64,6 @@ const LAYER_MAP_PROGRAM_RELATIVE: u32 = 0x0d10;
 // Only ordinal-zero payload records are supported by the observed terminal file-map binding.
 // Other ordinals fail closed rather than select the adjacent program.
 const FILE_MAP_PROGRAM_RELATIVE: u32 = 0x3210;
-const AL_PROGRAM_WINDOW_LENGTH: u32 = MAX_AL_PROGRAM_BYTES as u32;
 
 const STATE_ROW_COUNT_RELATIVE: u32 = 0x2534;
 const STATE_ROWS_RELATIVE: u32 = 0x25a0;
@@ -76,7 +76,6 @@ const STATE_B_ROW_STRIDE: u32 = 0x10;
 const STATE_B_ROW_COUNT: usize = 2;
 
 const OUTER_PAYLOAD_RECORDS_RELATIVE: u32 = 0x320;
-const MAX_PAYLOAD_REPLAY_WORK: usize = 512 << 20;
 const MAX_ROOTED_SECURITY_DIRECTORY_BYTES: usize = 1 << 20;
 const WIN_CERTIFICATE_HEADER_SIZE: usize = 8;
 
@@ -283,37 +282,6 @@ fn checksum_at(
     label: &str,
 ) -> Result<u32> {
     shared::checksum_descriptor(image, rva_offset(base, relative, label)?, table)
-}
-
-fn prepare_checksum_header(
-    image: &mut [u8],
-    source: &BoundPayloadSource<'_>,
-    anchor: u32,
-) -> Result<()> {
-    let pe_offset = source
-        .pe
-        .opt
-        .checked_sub(24)
-        .context("PE optional-header base underflows")?;
-    // `anchor` is `root + 0x18`; the native reads
-    // `root + 0x10 + {0x15e0, 0x15dc, 0x1600, 0x1604}`.
-    for (source_relative, pe_relative) in [
-        (0x15d8, 0x90),
-        (0x15d4, 0x94),
-        (0x15f8, 0x98),
-        (0x15fc, 0x9c),
-    ] {
-        let value = read_u32(
-            image,
-            rva_offset(anchor, source_relative, "root header-checksum source")?,
-        )?;
-        write_u32(image, pe_offset + pe_relative, value)?;
-    }
-    // The native controller authenticates the pre-payload header with the
-    // packed relocation directory suppressed; terminal metadata restores it.
-    write_u32(image, pe_offset + 0xb0, 0)?;
-    write_u32(image, pe_offset + 0xb4, 0)?;
-    Ok(())
 }
 
 fn bounded_header_checksum_list(
@@ -1288,7 +1256,7 @@ fn parse_rooted_payload_records(
             .and_then(|value| value.checked_add(destination_length))
             .context("rooted payload replay work overflows")?;
         ensure!(
-            work <= MAX_PAYLOAD_REPLAY_WORK,
+            work <= MAX_REPLAY_WORK,
             "rooted payload replay exceeds its byte-work budget"
         );
         blocks.push(PayloadBlock {
@@ -1411,7 +1379,9 @@ pub(super) fn probe(
     let mut base_image = shared::materialize_konn_bootstrap(source, &info, cancellation)?;
     let anchor_rva = add_rva(root_rva, ROOT_ANCHOR_RELATIVE, "controller control base")?;
     let table = crc32_table();
-    prepare_checksum_header(&mut base_image, source, anchor_rva)?;
+    let offsets = [0x15d8, 0x15d4, 0x15f8, 0x15fc]
+        .map(|at| rva_offset(anchor_rva, at, "root header-checksum source"));
+    super::root_header::prepare_directories(&mut base_image, source, offsets)?;
     let header_checksum =
         bounded_header_checksum_list(&base_image, anchor_rva, &table, cancellation)?;
     let primary_descriptor_rva = add_rva(

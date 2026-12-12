@@ -8,7 +8,7 @@ use crate::pipeline::outcome::{
     SelectedRootedNativeController,
 };
 use crate::pipeline::stages::payload::nested::{LfsrAlMapCandidate, crc32_table};
-use crate::util::bytes::{checked_u32_range as checked_range, read_u32, write_u32};
+use crate::util::bytes::{checked_u32_range as checked_range, read_u32};
 
 use super::super::replay::{AuthenticatedPayloadPlan, PayloadPlanCandidate};
 use super::super::source::BoundPayloadSource;
@@ -17,18 +17,14 @@ use super::codec_relocation::{
     ExactPostStage5Input, ExactPostStage5Replay, PostStage5Finalizer,
     finalize_post_stage5_as_authenticated_image, replay_exact_post_stage5,
 };
+use super::root_header;
 use super::shared::{
-    self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
 };
 
 // These values describe the decoded AMD64 controller grammar. They are offsets
 // from controller-owned state, never packed-input identifiers.
 const ROOT_FROM_KONN_SOURCE: u32 = 0x1a38;
-const ROOT_PRIMARY_DESCRIPTOR: u32 = 0x78;
-const ROOT_PRIMARY_LITERAL: u32 = 0x14;
-const ROOT_SECONDARY_CHECKSUM: u32 = 0x30;
-const ROOT_PRIMARY_CHECKSUM: u32 = 0x38;
-const ROOT_HEADER_LIST: u32 = 0xb8;
 const ROOT_CONTROL_LENGTH: u32 = 0xe8;
 const ROOT_PRIMARY_SOURCE_LENGTH: u32 = 0x1118;
 const ROOT_PRIMARY_CHECKSUM_LENGTH: u32 = 0x20c0;
@@ -73,8 +69,6 @@ const TERMINAL_FILE_PROGRAM_WINDOW_LENGTH: u32 =
 const TERMINAL_FILE_CHECKSUM_SLOT_FROM_DESTINATION: u32 = 0x5080;
 const TERMINAL_MARKER: [u8; 8] = *b"pm\0\0cm\0\0";
 const TERMINAL_KIND: [u8; 8] = [0, 0, 0, 0x40, 1, 0, 0, 0];
-
-const MAX_REPLAY_WORK: usize = 512 << 20;
 
 /// State established by a bounded KONN-root probe.
 pub(crate) struct Probe {
@@ -207,7 +201,11 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
     };
     let primary = match descriptor(
         image,
-        add_rva(root, ROOT_PRIMARY_DESCRIPTOR, "root primary descriptor")?,
+        add_rva(
+            root,
+            root_header::PRIMARY_DESCRIPTOR,
+            "root primary descriptor",
+        )?,
         "root primary descriptor",
     ) {
         Ok(stage) => stage,
@@ -235,7 +233,11 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
 
     let secondary = match descriptor(
         image,
-        add_rva(root, ROOT_SECONDARY_CHECKSUM, "root secondary checksum")?,
+        add_rva(
+            root,
+            root_header::SECONDARY_CHECKSUM,
+            "root secondary checksum",
+        )?,
         "root secondary checksum",
     ) {
         Ok(stage) => stage,
@@ -248,7 +250,7 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
     }
     let checksum = match descriptor(
         image,
-        add_rva(root, ROOT_PRIMARY_CHECKSUM, "root primary checksum")?,
+        add_rva(root, root_header::PRIMARY_CHECKSUM, "root primary checksum")?,
         "root primary checksum",
     ) {
         Ok(stage) => stage,
@@ -269,7 +271,7 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
 
     let header_first = match descriptor(
         image,
-        add_rva(root, ROOT_HEADER_LIST, "root header checksum list")?,
+        add_rva(root, root_header::HEADER_LIST, "root header checksum list")?,
         "root header checksum record",
     ) {
         Ok(stage) => stage,
@@ -289,28 +291,13 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
     Ok(true)
 }
 
-fn prepare_header(image: &mut [u8], source: &BoundPayloadSource<'_>, root: u32) -> Result<()> {
-    let pe_header = source
-        .pe
-        .opt
-        .checked_sub(24)
-        .context("PE header offset underflows")?;
-    for (relative, pe_relative) in [(8u32, 0x90usize), (4, 0x94), (40, 0x98), (44, 0x9c)] {
-        let value = read_u32(image, rva_offset(root, relative, "root header control")?)?;
-        write_u32(image, pe_header + pe_relative, value)?;
-    }
-    write_u32(image, pe_header + 0xb0, 0)?;
-    write_u32(image, pe_header + 0xb4, 0)?;
-    Ok(())
-}
-
 fn header_checksum(
     image: &[u8],
     root: u32,
     table: &[u32; 256],
     cancellation: Option<&CancellationToken>,
 ) -> Result<u32> {
-    let mut cursor = add_rva(root, ROOT_HEADER_LIST, "root header checksum list")?;
+    let mut cursor = add_rva(root, root_header::HEADER_LIST, "root header checksum list")?;
     let mut checksum = 0u32;
     let mut replay_work = 0usize;
     for index in 0..MAX_STAGE_LIST_ENTRIES {
@@ -653,7 +640,8 @@ pub(super) fn probe(
         }
         _ => return Ok(None),
     };
-    if prepare_header(&mut controller_image, source, root_rva).is_err() {
+    let offsets = [8, 4, 40, 44].map(|at| rva_offset(root_rva, at, "root header control"));
+    if super::root_header::prepare_directories(&mut controller_image, source, offsets).is_err() {
         return Ok(None);
     }
 
@@ -664,7 +652,7 @@ pub(super) fn probe(
     };
     let primary_checksum = match checksum_descriptor(
         &controller_image,
-        add_rva(root_rva, ROOT_PRIMARY_CHECKSUM, "primary checksum")?,
+        add_rva(root_rva, root_header::PRIMARY_CHECKSUM, "primary checksum")?,
         &table,
         "primary checksum",
     ) {
@@ -673,7 +661,7 @@ pub(super) fn probe(
     };
     let primary_literal = match read_u32(
         &controller_image,
-        rva_offset(root_rva, ROOT_PRIMARY_LITERAL, "primary literal")?,
+        rva_offset(root_rva, root_header::PRIMARY_LITERAL, "primary literal")?,
     ) {
         Ok(value) if value != 0 => value,
         _ => return Ok(None),
@@ -710,7 +698,11 @@ pub(super) fn recover(
     }
 
     let table = crc32_table();
-    let primary_descriptor_rva = add_rva(root_rva, ROOT_PRIMARY_DESCRIPTOR, "primary descriptor")?;
+    let primary_descriptor_rva = add_rva(
+        root_rva,
+        root_header::PRIMARY_DESCRIPTOR,
+        "primary descriptor",
+    )?;
     let stage1 = decrypt_native_dwords(
         &mut controller_image,
         primary_descriptor_rva,
@@ -776,7 +768,7 @@ pub(super) fn recover(
 
     let checksum2 = checksum_descriptor(
         &controller_image,
-        add_rva(root_rva, ROOT_SECONDARY_CHECKSUM, "stage3 checksum")?,
+        add_rva(root_rva, root_header::SECONDARY_CHECKSUM, "stage3 checksum")?,
         &table,
         "stage3 checksum",
     )?;

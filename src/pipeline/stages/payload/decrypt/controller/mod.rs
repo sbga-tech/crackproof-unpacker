@@ -4,8 +4,10 @@
 
 mod codec_control_metadata;
 mod codec_control_payload;
+mod codec_discovery;
 mod codec_operation_dispatch;
 mod codec_relocation;
+mod common_codec;
 mod image_base_metadata_binding;
 mod payload_checksum_manifest;
 mod root_header;

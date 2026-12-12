@@ -22,49 +22,21 @@ use super::super::{
     merged_payload_block_destination_ranges, payload_block_destination_range,
 };
 use super::shared::{
-    self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, KonnInfo, MAX_REPLAY_WORK, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
 };
-use super::{ControllerFinalizer, ControllerProposal};
+use super::{ControllerFinalizer, ControllerProposal, codec_discovery, common_codec, root_header};
 
-const PRIMARY_DESCRIPTOR_RELATIVE: u32 = 5_712;
-const PRIMARY_KEY_LITERAL_RELATIVE: u32 = 5_612;
-const PRIMARY_CHECKSUM_RELATIVE: u32 = 5_648;
-const HEADER_CHECKSUM_LIST_RELATIVE: u32 = 5_776;
-const LAYER_CHECKSUM_RELATIVE: u32 = 5_640;
-const PRIMARY_IMPORT_RELATIVE: u32 = 3_444;
-const PRIMARY_TABLE_KEY_RELATIVE: u32 = 3_448;
-const PRIMARY_CRC_DESCRIPTOR_RELATIVE: u32 = 3_488;
-const PRIMARY_CHECKSUM3_RELATIVE: u32 = 3_480;
-const PRIMARY_CHECKSUM4_RELATIVE: u32 = 3_472;
-const PRIMARY_CODEC_DESCRIPTOR_RELATIVE: u32 = 3_632;
-const PRIMARY_LAYER1_DESCRIPTOR_RELATIVE: u32 = 3_712;
-const PRIMARY_LAYER2_DESCRIPTOR_RELATIVE: u32 = 3_728;
-const PRIMARY_LAYER3_DESCRIPTOR_RELATIVE: u32 = 3_760;
-const PRIMARY_FINAL_DESCRIPTOR_RELATIVE: u32 = 3_840;
-const CODEC_PARAMETER_RELATIVE: u32 = 9_160;
-const CODEC_RELOCATION_RELATIVE: u32 = 9_248;
-const CODEC_RELOCATION_RECORD_SIZE: u32 = 16;
-const CODEC_PARAMETER_DESCRIPTOR_RELATIVES: [u32; 4] = [0, 8, 32, 40];
-const MAP_LAYER_KEY_RELATIVE: u32 = 3_160;
-const DESCRIPTOR_LAYER_PROGRAM_RELATIVE: u32 = 0x0c80;
-const DESCRIPTOR_FILE_PROGRAM_RELATIVE: u32 = 0x3070;
-const FINAL_PAYLOAD_LIST_RELATIVE: u32 = 11_976;
-const FINAL_METADATA_LIST_RELATIVE: u32 = 12_312;
+const ROOT_CONTROL_RELATIVE: u32 = 0x15d8;
 const CONTROLLER_METADATA_RELATIVE: u32 = 16;
 const CONTROLLER_METADATA_LENGTH: u32 = 656;
 const CONTROLLER_DIRECTORIES_RELATIVE: u32 = 48;
 const CONTROLLER_DIRECTORIES_LENGTH: usize = 128;
-const MAX_FILE_REPLAY_WORK: usize = 512 << 20;
-const MAX_ZERO_FILL_BYTES: usize = 512 << 20;
 const IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR: usize = 14;
-
 pub(crate) struct Probe {
     info: KonnInfo,
     base_image: Vec<u8>,
     anchor_rva: u32,
     header_checksum: u32,
-    primary_checksum: u32,
-    primary_literal: u32,
     primary_key: u32,
 }
 
@@ -112,8 +84,10 @@ pub(super) struct ExactPostStage5Replay {
 /// Rooted state required by the standard terminal sequence after a family has
 /// decrypted its byte-map layer.
 pub(super) struct StandardPostMapLayerInput<'a> {
-    pub(super) primary_rva: u32,
+    pub(super) checksum4_descriptor_rva: u32,
+    pub(super) final_descriptor_rva: u32,
     pub(super) map_layer_rva: u32,
+    pub(super) map_layer_seed_relative: u32,
     pub(super) metadata_controller_rva: u32,
     pub(super) header_checksum: u32,
     pub(super) checksum3: u32,
@@ -289,24 +263,6 @@ fn checksum_at(
     shared::checksum_descriptor(image, rva_offset(base, relative, label)?, table)
 }
 
-fn prepare_checksum_header(
-    image: &mut [u8],
-    source: &BoundPayloadSource<'_>,
-    anchor: u32,
-) -> Result<()> {
-    let pe_offset = source.pe.opt - 24;
-    for (source_relative, pe_relative) in [(5_600, 144), (5_596, 148), (5_632, 152), (5_636, 156)] {
-        let value = read_u32(
-            image,
-            rva_offset(anchor, source_relative, "header checksum source")?,
-        )?;
-        write_u32(image, pe_offset + pe_relative, value)?;
-    }
-    write_u32(image, pe_offset + 176, 0)?;
-    write_u32(image, pe_offset + 180, 0)?;
-    Ok(())
-}
-
 fn bounded_header_checksum_list(
     image: &[u8],
     anchor: u32,
@@ -315,7 +271,7 @@ fn bounded_header_checksum_list(
 ) -> Result<u32> {
     let mut cursor = add_rva(
         anchor,
-        HEADER_CHECKSUM_LIST_RELATIVE,
+        ROOT_CONTROL_RELATIVE + root_header::HEADER_LIST,
         "header checksum list",
     )?;
     let mut checksum = 0u32;
@@ -336,26 +292,6 @@ fn bounded_header_checksum_list(
             .context("header checksum cursor overflows")?;
     }
     bail!("DLL controller header-checksum list exceeds its entry budget")
-}
-
-fn process_codec_relocation(
-    image: &mut [u8],
-    record_rva: u32,
-    cancellation: Option<&CancellationToken>,
-) -> Result<()> {
-    let record = usize::try_from(record_rva).context("codec relocation RVA does not fit usize")?;
-    let kind = read_u32(image, record)?;
-    if kind & 0x0f == 1 {
-        shared::transform_shift3_descriptor(image, record + 4, cancellation)?;
-    } else if kind == 2 {
-        shared::copy_stage_list(image, read_u32(image, record + 4)?, cancellation)?;
-    } else {
-        ensure!(
-            kind == 0,
-            "unsupported DLL codec relocation action {kind:#x}"
-        );
-    }
-    Ok(())
 }
 
 fn decrypt_metadata_records(
@@ -452,7 +388,7 @@ fn parse_payload_and_zero_lists(
             .and_then(|value| value.checked_add(destination_length))
             .context("DLL payload replay work overflows")?;
         ensure!(
-            replay_work <= MAX_FILE_REPLAY_WORK,
+            replay_work <= MAX_REPLAY_WORK,
             "DLL payload replay exceeds its byte-work budget"
         );
         blocks.push(PayloadBlock {
@@ -496,7 +432,7 @@ fn parse_payload_and_zero_lists(
             .checked_add(range.len())
             .context("DLL zero-fill byte count overflows")?;
         ensure!(
-            zero_bytes <= MAX_ZERO_FILL_BYTES,
+            zero_bytes <= MAX_REPLAY_WORK,
             "DLL zero-fill list exceeds its byte-work budget"
         );
         zero_ranges.push(range);
@@ -624,7 +560,8 @@ fn replay_exact_post_stage5_with_metadata_records(
 }
 
 struct RootedStandardFinalControllerInput<'a> {
-    primary_rva: u32,
+    checksum4_descriptor_rva: u32,
+    final_descriptor_rva: u32,
     header_checksum: u32,
     prior_checksum: u32,
     map_key: u32,
@@ -639,7 +576,8 @@ fn decrypt_rooted_standard_final_controller(
     cancellation: Option<&CancellationToken>,
 ) -> Result<(u32, StageDescriptor)> {
     let RootedStandardFinalControllerInput {
-        primary_rva,
+        checksum4_descriptor_rva,
+        final_descriptor_rva,
         header_checksum,
         prior_checksum,
         map_key,
@@ -648,18 +586,8 @@ fn decrypt_rooted_standard_final_controller(
         layer_program,
     } = input;
     let table = crc32_table();
-    let checksum4 = checksum_at(
-        image,
-        primary_rva,
-        PRIMARY_CHECKSUM4_RELATIVE,
-        &table,
-        "final controller checksum",
-    )?;
-    let final_descriptor = rva_offset(
-        primary_rva,
-        PRIMARY_FINAL_DESCRIPTOR_RELATIVE,
-        "final controller descriptor",
-    )?;
+    let checksum4 = shared::checksum_descriptor(image, checksum4_descriptor_rva as usize, &table)?;
+    let final_descriptor = final_descriptor_rva as usize;
     let final_controller_rva = read_u32(image, final_descriptor)?;
     let final_stage = shared::read_stage_descriptor(image, final_descriptor)?;
     let final_stage_end = final_stage
@@ -703,7 +631,7 @@ pub(super) fn replay_standard_post_map_layer(
             image,
             rva_offset(
                 input.map_layer_rva,
-                MAP_LAYER_KEY_RELATIVE,
+                input.map_layer_seed_relative,
                 "final controller key",
             )?,
         )?,
@@ -712,7 +640,8 @@ pub(super) fn replay_standard_post_map_layer(
     let (final_controller_rva, final_stage) = decrypt_rooted_standard_final_controller(
         image,
         RootedStandardFinalControllerInput {
-            primary_rva: input.primary_rva,
+            checksum4_descriptor_rva: input.checksum4_descriptor_rva,
+            final_descriptor_rva: input.final_descriptor_rva,
             header_checksum: input.header_checksum,
             prior_checksum: input.checksum3,
             map_key,
@@ -722,21 +651,28 @@ pub(super) fn replay_standard_post_map_layer(
         },
         cancellation,
     )?;
+    let final_range = checked_range(
+        image.len(),
+        final_stage.destination,
+        final_stage.destination_length,
+        "final controller stage",
+    )?;
+    let terminal_layout = codec_discovery::terminal_layout(&image[final_range])?;
     let file_program = exact_descriptor_stage_program(
         image,
         final_stage,
         final_controller_rva,
-        DESCRIPTOR_FILE_PROGRAM_RELATIVE,
+        terminal_layout.file_program,
         "ordinary descriptor file byte-map program",
     )?;
     let metadata_list_pointer_slot_rva = add_rva(
         final_controller_rva,
-        FINAL_METADATA_LIST_RELATIVE,
+        terminal_layout.metadata_list,
         "controller metadata-list pointer",
     )?;
     let payload_list_pointer_slot_rva = add_rva(
         final_controller_rva,
-        FINAL_PAYLOAD_LIST_RELATIVE,
+        terminal_layout.payload_list,
         "payload-list pointer",
     )?;
     let ExactPostStage5Replay {
@@ -830,23 +766,6 @@ fn validate_authenticated_post_stage5_plan(
     Ok(())
 }
 
-fn materialize_native_payload_base(source: &BoundPayloadSource<'_>) -> Result<Vec<u8>> {
-    let mut image = source
-        .pe
-        .map_image(source.packed)
-        .context("mapping packed PE for native DLL payload replay")?;
-    let start = usize::try_from(source.bootstrap.destination_rva)
-        .context("native DLL bootstrap destination does not fit usize")?;
-    let end = start
-        .checked_add(source.outer.len())
-        .context("native DLL bootstrap range overflows")?;
-    image
-        .get_mut(start..end)
-        .context("native DLL bootstrap range exceeds mapped image")?
-        .copy_from_slice(&source.outer);
-    Ok(image)
-}
-
 fn decrypted_image_from_authenticated_terminal(
     block_table: &PayloadBlockTable,
     image: Vec<u8>,
@@ -916,12 +835,13 @@ pub(super) fn probe_rooted(
         anchor_rva,
     } = rooted;
     let table = crc32_table();
-    prepare_checksum_header(&mut image, source, anchor_rva)?;
+    let root_rva = add_rva(anchor_rva, ROOT_CONTROL_RELATIVE, "root control")?;
+    root_header::prepare(&mut image, source, root_rva, 0)?;
     let header_checksum = bounded_header_checksum_list(&image, anchor_rva, &table, cancellation)?;
     let primary_descriptor = descriptor_at(
         &image,
-        anchor_rva,
-        PRIMARY_DESCRIPTOR_RELATIVE,
+        root_rva,
+        root_header::PRIMARY_DESCRIPTOR,
         "primary descriptor",
     )?;
     ensure!(
@@ -936,16 +856,16 @@ pub(super) fn probe_rooted(
     )?;
     let primary_checksum = checksum_at(
         &image,
-        anchor_rva,
-        PRIMARY_CHECKSUM_RELATIVE,
+        root_rva,
+        root_header::PRIMARY_CHECKSUM,
         &table,
         "primary checksum",
     )?;
     let primary_literal = read_u32(
         &image,
         rva_offset(
-            anchor_rva,
-            PRIMARY_KEY_LITERAL_RELATIVE,
+            root_rva,
+            root_header::PRIMARY_LITERAL,
             "primary key literal",
         )?,
     )?;
@@ -954,8 +874,6 @@ pub(super) fn probe_rooted(
         base_image: image,
         anchor_rva,
         header_checksum,
-        primary_checksum,
-        primary_literal,
         primary_key: header_checksum ^ primary_checksum ^ primary_literal,
     })
 }
@@ -973,12 +891,15 @@ pub(super) fn recover(
         base_image: mut image,
         anchor_rva: anchor,
         header_checksum,
-        primary_checksum,
-        primary_literal,
         primary_key,
     } = probe;
     let table = crc32_table();
-    let primary_descriptor = rva_offset(anchor, PRIMARY_DESCRIPTOR_RELATIVE, "primary descriptor")?;
+    let root_rva = add_rva(anchor, ROOT_CONTROL_RELATIVE, "root control")?;
+    let primary_descriptor = rva_offset(
+        root_rva,
+        root_header::PRIMARY_DESCRIPTOR,
+        "primary descriptor",
+    )?;
     let primary = read_u32(&image, primary_descriptor)?;
     shared::decrypt_rotating_dword_descriptor(
         &mut image,
@@ -988,83 +909,45 @@ pub(super) fn recover(
         cancellation,
     )
     .context("decrypting DLL primary descriptor")?;
+    let primary_stage = shared::read_stage_descriptor(&image, primary_descriptor)?;
 
-    let import_key = read_u32(
-        &image,
-        rva_offset(primary, PRIMARY_IMPORT_RELATIVE, "primary import key")?,
-    )?;
-    let codec_descriptor = rva_offset(
-        primary,
-        PRIMARY_CODEC_DESCRIPTOR_RELATIVE,
-        "codec descriptor",
-    )?;
-    let codec = read_u32(&image, codec_descriptor)?;
-    shared::decrypt_rotating_dword_descriptor(
+    let common_codec::Replay {
+        stage2,
+        checksum_pairs_rva,
+        stage3_descriptor_rva: layer1_descriptor,
+        stage3b_descriptor_rva: layer2_descriptor,
+        stage4_descriptor_rva: layer3_descriptor,
+        stage5_descriptor_rva: final_descriptor_rva,
+        key_rvas,
+        file_decoder_table,
+        layer_decoder_table,
+        file_raw_aes_key,
+        layer_raw_aes_key,
+        layer_aes,
+        ..
+    } = common_codec::replay(
         &mut image,
-        codec_descriptor,
-        import_key,
-        19,
+        primary_stage,
+        &info,
+        common_codec::Family::Relocation,
         cancellation,
-    )
-    .with_context(|| {
-        format!(
-            "decrypting DLL codec descriptor (header_checksum={header_checksum:#x}, primary_checksum={primary_checksum:#x}, primary_literal={primary_literal:#x}, primary_key={primary_key:#x}, primary={primary:#x}, descriptor={codec_descriptor:#x}, codec={codec:#x}, source={:#x}, length={:#x})",
-            read_u32(&image, codec_descriptor).unwrap_or_default(),
-            read_u32(&image, codec_descriptor + 4).unwrap_or_default(),
-        )
-    })?;
-    for relative in [
-        CODEC_RELOCATION_RELATIVE,
-        CODEC_RELOCATION_RELATIVE + CODEC_RELOCATION_RECORD_SIZE,
-    ] {
-        process_codec_relocation(
-            &mut image,
-            add_rva(codec, relative, "codec relocation")?,
-            cancellation,
-        )?;
-    }
-
-    let parameter_base = add_rva(codec, CODEC_PARAMETER_RELATIVE, "codec parameters")?;
-    let mut key_rvas = [0u32; 4];
-    for (slot, relative) in key_rvas
-        .iter_mut()
-        .zip(CODEC_PARAMETER_DESCRIPTOR_RELATIVES)
-    {
-        let descriptor = usize::try_from(add_rva(
-            parameter_base,
-            relative,
-            "codec parameter descriptor",
-        )?)
-        .context("codec parameter descriptor RVA does not fit usize")?;
-        shared::transform_shift3_descriptor(&mut image, descriptor, cancellation)?;
-        *slot = read_u32(&image, descriptor)?;
-    }
-    let layer_decoder_table = shared::snapshot_decoder_table(&image, key_rvas[1])?;
-    let file_decoder_table = shared::snapshot_decoder_table(&image, key_rvas[0])?;
-    let (layer_raw_aes_key, layer_aes) = shared::recover_aes_context(&image, key_rvas[3])?;
-    let (file_raw_aes_key, _) = shared::recover_aes_context(&image, key_rvas[2])?;
+    )?;
+    let codec = stage2.source;
 
     let layer_checksum = checksum_at(
         &image,
-        anchor,
-        LAYER_CHECKSUM_RELATIVE,
+        root_rva,
+        root_header::SECONDARY_CHECKSUM,
         &table,
         "first layer checksum",
     )?;
     let table_key = shared::advance_key(
-        read_u32(
-            &image,
-            rva_offset(primary, PRIMARY_TABLE_KEY_RELATIVE, "layer table key")?,
-        )?,
+        common_codec::stage3_seed(&image, primary, checksum_pairs_rva)?,
         4,
     );
     shared::decrypt_stage(
         &mut image,
-        rva_offset(
-            primary,
-            PRIMARY_LAYER1_DESCRIPTOR_RELATIVE,
-            "first layer descriptor",
-        )?,
+        layer1_descriptor as usize,
         table_key ^ layer_checksum ^ header_checksum,
         &layer_aes,
         &layer_decoder_table,
@@ -1073,11 +956,9 @@ pub(super) fn recover(
     )
     .context("decrypting DLL first layer")?;
 
-    let crc_descriptor = descriptor_at(
+    let crc_descriptor = shared::read_stage_descriptor(
         &image,
-        primary,
-        PRIMARY_CRC_DESCRIPTOR_RELATIVE,
-        "CRC descriptor",
+        add_rva(checksum_pairs_rva, 24, "CRC descriptor")? as usize,
     )?;
     let crc_range = checked_range(
         image.len(),
@@ -1091,15 +972,10 @@ pub(super) fn recover(
     );
     let crc = crackproof_checksum(&image[crc_range.clone()], &table);
     let trailing = read_u32(&image, crc_range.end - 4)?;
-    let layer2_descriptor = rva_offset(
-        primary,
-        PRIMARY_LAYER2_DESCRIPTOR_RELATIVE,
-        "second layer descriptor",
-    )?;
-    let layer2 = read_u32(&image, layer2_descriptor)?;
+    let layer2 = read_u32(&image, layer2_descriptor as usize)?;
     shared::decrypt_stage(
         &mut image,
-        layer2_descriptor,
+        layer2_descriptor as usize,
         crc ^ header_checksum ^ trailing,
         &layer_aes,
         &layer_decoder_table,
@@ -1108,22 +984,25 @@ pub(super) fn recover(
     )
     .context("decrypting DLL second layer")?;
 
-    let checksum3 = checksum_at(
+    let checksum3 = shared::checksum_descriptor(
         &image,
-        primary,
-        PRIMARY_CHECKSUM3_RELATIVE,
+        add_rva(checksum_pairs_rva, 16, "third layer checksum")? as usize,
         &table,
-        "third layer checksum",
     )?;
+    let layer2_stage = shared::read_stage_descriptor(&image, layer2_descriptor as usize)?;
+    let layer2_range = checked_range(
+        image.len(),
+        layer2_stage.destination,
+        layer2_stage.destination_length,
+        "DLL second layer",
+    )?;
+    let layer3_literal_relative =
+        codec_discovery::stage_slot(&image[layer2_range], 0x20, "third layer key literal")?;
     let layer3_literal = !read_u32(
         &image,
-        rva_offset(layer2, 1_968, "third layer key literal")?,
+        rva_offset(layer2, layer3_literal_relative, "third layer key literal")?,
     )?;
-    let layer3_descriptor = rva_offset(
-        primary,
-        PRIMARY_LAYER3_DESCRIPTOR_RELATIVE,
-        "third layer descriptor",
-    )?;
+    let layer3_descriptor = layer3_descriptor as usize;
     let layer3 = shared::read_stage_descriptor(&image, layer3_descriptor)?;
     shared::decrypt_stage(
         &mut image,
@@ -1136,11 +1015,18 @@ pub(super) fn recover(
     )
     .context("decrypting DLL byte-map layer")?;
     let map_layer = read_u32(&image, layer3_descriptor)?;
+    let layer3_range = checked_range(
+        image.len(),
+        layer3.destination,
+        layer3.destination_length,
+        "DLL byte-map layer",
+    )?;
+    let map_layout = codec_discovery::map_layer(&image[layer3_range])?;
     let layer_program = exact_descriptor_stage_program(
         &image,
         layer3,
         map_layer,
-        DESCRIPTOR_LAYER_PROGRAM_RELATIVE,
+        map_layout.program,
         "ordinary descriptor layer byte-map program",
     )?;
     let StandardPostMapLayerReplay {
@@ -1155,8 +1041,10 @@ pub(super) fn recover(
         &mut image,
         source,
         StandardPostMapLayerInput {
-            primary_rva: primary,
+            checksum4_descriptor_rva: add_rva(checksum_pairs_rva, 8, "final controller checksum")?,
+            final_descriptor_rva,
             map_layer_rva: map_layer,
+            map_layer_seed_relative: map_layout.seed,
             metadata_controller_rva: info[3],
             layer_program,
             header_checksum,
@@ -1174,7 +1062,7 @@ pub(super) fn recover(
     let base_image = if managed_com_descriptor(source).is_some() {
         image
     } else {
-        materialize_native_payload_base(source)?
+        root_header::output_image(source, &info)?
     };
     Ok(ControllerProposal {
         base_image,
