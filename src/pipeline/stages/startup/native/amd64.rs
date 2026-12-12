@@ -1,9 +1,9 @@
+use super::super::*;
 use crate::pe::Pe;
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
-
-use super::super::*;
 const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const AMD64_DEFAULT_SECURITY_COOKIE: u64 = 0x0000_2b99_2ddf_a232;
 const MAX_SEMANTIC_VENEERS: usize = 4_096;
@@ -70,7 +70,7 @@ struct Amd64RuntimeFunction {
 }
 
 #[derive(Debug)]
-struct Amd64RuntimeFunctionIndex {
+pub(crate) struct Amd64RuntimeFunctionIndex {
     records: Vec<Amd64RuntimeFunction>,
 }
 
@@ -208,13 +208,40 @@ impl Amd64RuntimeFunctionIndex {
     }
 }
 
-pub(crate) fn discover_amd64_semantic_entry(mapped: &[u8], pe: &Pe) -> Result<SemanticEntry> {
-    if let Some(entry) = discover_amd64_msvc_semantic_entry(mapped, pe)? {
-        return Ok(entry);
-    }
-
+pub(crate) fn parse_amd64_runtime_functions(
+    mapped: &[u8],
+    pe: &Pe,
+) -> Result<Option<Amd64RuntimeFunctionIndex>> {
     let executable_ranges = executable_section_ranges(mapped, pe)?;
     ensure_executable_scan_bound(&executable_ranges)?;
+    Amd64RuntimeFunctionIndex::parse(mapped, pe, &executable_ranges)
+}
+
+pub(crate) fn discover_amd64_semantic_entry(mapped: &[u8], pe: &Pe) -> Result<SemanticEntry> {
+    let runtime_functions = parse_amd64_runtime_functions(mapped, pe)?;
+    discover_amd64_semantic_entry_with_index(mapped, pe, runtime_functions.as_ref())
+}
+
+pub(crate) fn discover_amd64_semantic_entry_with_index(
+    mapped: &[u8],
+    pe: &Pe,
+    runtime_functions: Option<&Amd64RuntimeFunctionIndex>,
+) -> Result<SemanticEntry> {
+    let executable_ranges = executable_section_ranges(mapped, pe)?;
+    ensure_executable_scan_bound(&executable_ranges)?;
+    if let Some(runtime_functions) = runtime_functions {
+        let entries =
+            amd64_msvc_semantic_entries(mapped, pe, &executable_ranges, runtime_functions)?;
+        match entries.as_slice() {
+            [] => {}
+            [entry] => return Ok(*entry),
+            _ => bail!(
+                "found {} structurally valid AMD64 MSVC semantic entries",
+                entries.len()
+            ),
+        }
+    }
+
     let veneer_starts = amd64_veneer_starts(mapped, &executable_ranges)?;
     let jumps = amd64_executable_jumps(mapped, &executable_ranges, &veneer_starts)?;
 
@@ -265,27 +292,6 @@ pub(crate) fn discover_amd64_semantic_entry(mapped: &[u8], pe: &Pe) -> Result<Se
         [entry] => Ok(*entry),
         _ => bail!(
             "found {} structurally valid AMD64 semantic entries",
-            entries.len()
-        ),
-    }
-}
-
-pub(crate) fn discover_amd64_msvc_semantic_entry(
-    mapped: &[u8],
-    pe: &Pe,
-) -> Result<Option<SemanticEntry>> {
-    let executable_ranges = executable_section_ranges(mapped, pe)?;
-    ensure_executable_scan_bound(&executable_ranges)?;
-    let Some(runtime_functions) = Amd64RuntimeFunctionIndex::parse(mapped, pe, &executable_ranges)?
-    else {
-        return Ok(None);
-    };
-    let entries = amd64_msvc_semantic_entries(mapped, pe, &executable_ranges, &runtime_functions)?;
-    match entries.as_slice() {
-        [] => Ok(None),
-        [entry] => Ok(Some(*entry)),
-        _ => bail!(
-            "found {} structurally valid AMD64 MSVC semantic entries",
             entries.len()
         ),
     }
@@ -1013,42 +1019,66 @@ fn amd64_legacy_crt_markers(bytes: &[u8]) -> bool {
 }
 
 fn amd64_veneer_starts(mapped: &[u8], executable_ranges: &[Range<u32>]) -> Result<Vec<u32>> {
-    let mut starts = Vec::new();
+    const CHUNK_BYTES: u32 = 256 * 1024;
+    let mut chunks = Vec::new();
     for range in executable_ranges {
-        let length = usize::try_from(range.end - range.start)
-            .context("AMD64 executable range length does not fit usize")?;
-        let bytes = mapped_bytes(mapped, range.start, length)?;
-        for (offset, window) in bytes.windows(SEMANTIC_VENEER_LEN).enumerate() {
-            if window[0] != 0xe8 || window[DIRECT_REL32_LEN] != 0xe9 {
-                continue;
-            }
-            let entry_rva = range
-                .start
-                .checked_add(u32::try_from(offset).context("AMD64 veneer offset exceeds u32")?)
-                .context("AMD64 veneer RVA overflows")?;
-            let Ok(Some(Amd64Instruction::CallRel32 { .. })) =
-                decode_amd64_instruction(mapped, entry_rva)
-            else {
-                continue;
-            };
-            let jump_rva = entry_rva
-                .checked_add(DIRECT_REL32_LEN as u32)
-                .context("AMD64 semantic veneer JMP RVA overflow")?;
-            let Ok(Some(Amd64Instruction::JumpRel32 { .. })) =
-                decode_amd64_instruction(mapped, jump_rva)
-            else {
-                continue;
-            };
-
-            ensure!(
-                starts.len() < MAX_SEMANTIC_VENEERS,
-                "AMD64 semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
-            );
-            starts
-                .try_reserve(1)
-                .context("reserving AMD64 semantic veneer start")?;
-            starts.push(entry_rva);
+        let Some(last_rva) = range.end.checked_sub(SEMANTIC_VENEER_LEN as u32) else {
+            continue;
+        };
+        if last_rva < range.start {
+            continue;
         }
+        let mut cursor = range.start;
+        while cursor <= last_rva {
+            let end = cursor.saturating_add(CHUNK_BYTES - 1).min(last_rva);
+            chunks.push(cursor..=end);
+            let Some(next) = end.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+    }
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<u32>> {
+            let start = *chunk.start();
+            let end = *chunk.end();
+            let slice_len = usize::try_from(end - start)
+                .context("AMD64 veneer chunk length does not fit usize")?
+                + SEMANTIC_VENEER_LEN;
+            let bytes = mapped_bytes(mapped, start, slice_len)?;
+            let mut local = Vec::new();
+            for (offset, window) in bytes.windows(SEMANTIC_VENEER_LEN).enumerate() {
+                if window[0] != 0xe8 || window[DIRECT_REL32_LEN] != 0xe9 {
+                    continue;
+                }
+                let entry_rva = start + offset as u32;
+                let call_disp = i64::from(i32::from_le_bytes(window[1..5].try_into().unwrap()));
+                let call_target = i64::from(entry_rva) + DIRECT_REL32_LEN as i64 + call_disp;
+                if u32::try_from(call_target).is_err() {
+                    continue;
+                }
+                let jump_disp = i64::from(i32::from_le_bytes(window[6..10].try_into().unwrap()));
+                let jump_target = i64::from(entry_rva) + SEMANTIC_VENEER_LEN as i64 + jump_disp;
+                if u32::try_from(jump_target).is_err() {
+                    continue;
+                }
+                ensure!(
+                    local.len() < MAX_SEMANTIC_VENEERS,
+                    "AMD64 semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
+                );
+                local.push(entry_rva);
+            }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut starts = Vec::new();
+    for chunk_starts in per_chunk {
+        ensure!(
+            starts.len() + chunk_starts.len() <= MAX_SEMANTIC_VENEERS,
+            "AMD64 semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
+        );
+        starts.extend(chunk_starts);
     }
     Ok(starts)
 }
@@ -1068,30 +1098,71 @@ fn amd64_executable_jumps(
             },
         );
     }
+    if veneer_starts.is_empty() {
+        return Ok(jumps);
+    }
+    let mut sorted_targets = veneer_starts.to_vec();
+    sorted_targets.sort_unstable();
+    sorted_targets.dedup();
+    let min_target = sorted_targets[0];
+    let max_target = *sorted_targets.last().unwrap();
 
-    let mut jump_count = 0usize;
+    const CHUNK_BYTES: u32 = 256 * 1024;
+    let mut chunks = Vec::new();
     for range in executable_ranges {
-        let length = usize::try_from(range.end - range.start)
-            .context("AMD64 executable range length does not fit usize")?;
-        let bytes = mapped_bytes(mapped, range.start, length)?;
-        for (offset, window) in bytes.windows(DIRECT_REL32_LEN).enumerate() {
-            if window[0] != 0xe9 {
-                continue;
+        let Some(last_rva) = range.end.checked_sub(DIRECT_REL32_LEN as u32) else {
+            continue;
+        };
+        if last_rva < range.start {
+            continue;
+        }
+        let mut cursor = range.start;
+        while cursor <= last_rva {
+            let end = cursor.saturating_add(CHUNK_BYTES - 1).min(last_rva);
+            chunks.push(cursor..=end);
+            let Some(next) = end.checked_add(1) else {
+                break;
+            };
+            cursor = next;
+        }
+    }
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<(u32, u32)>> {
+            let start = *chunk.start();
+            let end = *chunk.end();
+            let slice_len = usize::try_from(end - start)
+                .context("AMD64 jump chunk length does not fit usize")?
+                + DIRECT_REL32_LEN;
+            let bytes = mapped_bytes(mapped, start, slice_len)?;
+            let mut hits = Vec::new();
+            for (offset, window) in bytes.windows(DIRECT_REL32_LEN).enumerate() {
+                if window[0] != 0xe9 {
+                    continue;
+                }
+                let rva = start + offset as u32;
+                let disp = i64::from(i32::from_le_bytes(window[1..5].try_into().unwrap()));
+                let target = i64::from(rva) + DIRECT_REL32_LEN as i64 + disp;
+                let Ok(target_rva) = u32::try_from(target) else {
+                    continue;
+                };
+                if target_rva < min_target || target_rva > max_target {
+                    continue;
+                }
+                if sorted_targets.binary_search(&target_rva).is_ok() {
+                    ensure!(
+                        hits.len() < MAX_EXECUTABLE_JUMPS,
+                        "matched AMD64 executable E9 rel32 predecessor budget of {MAX_EXECUTABLE_JUMPS} exceeded"
+                    );
+                    hits.push((target_rva, rva));
+                }
             }
-            let rva = range
-                .start
-                .checked_add(
-                    u32::try_from(offset).context("AMD64 executable jump offset exceeds u32")?,
-                )
-                .context("AMD64 executable jump RVA overflows")?;
-            let Ok(Some(Amd64Instruction::JumpRel32 { target_rva })) =
-                decode_amd64_instruction(mapped, rva)
-            else {
-                continue;
-            };
-            let Some(predecessors) = jumps.get_mut(&target_rva) else {
-                continue;
-            };
+            Ok(hits)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut jump_count = 0usize;
+    for hits in per_chunk {
+        for (target_rva, rva) in hits {
             jump_count = jump_count
                 .checked_add(1)
                 .context("matched AMD64 executable E9 rel32 predecessor count overflow")?;
@@ -1099,6 +1170,7 @@ fn amd64_executable_jumps(
                 jump_count <= MAX_EXECUTABLE_JUMPS,
                 "matched AMD64 executable E9 rel32 predecessor budget of {MAX_EXECUTABLE_JUMPS} exceeded"
             );
+            let predecessors = jumps.get_mut(&target_rva).expect("verified veneer target");
             predecessors.count = predecessors
                 .count
                 .checked_add(1)
