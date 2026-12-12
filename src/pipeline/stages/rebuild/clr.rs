@@ -4,12 +4,11 @@
 //! understands.  It validates metadata independently of stale PE directories;
 //! callers supply the bounded CLR metadata blob and the RVA-mapped image.
 
-use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::pe::Pe;
 use anyhow::{Context, Result, bail, ensure};
-
+use rayon::prelude::*;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 
 fn bytes(data: &[u8], offset: usize, length: usize) -> Result<&[u8]> {
@@ -313,6 +312,7 @@ struct Heaps {
 struct Metadata<'a> {
     bytes: &'a [u8],
     heaps: Heaps,
+    last_string_nul: Option<usize>,
 }
 
 fn width(column: Col, rows: &[u32; 64], heap_flags: u8) -> usize {
@@ -384,7 +384,7 @@ fn validate_string(metadata: &Metadata<'_>, index: u32) -> Result<()> {
         "#Strings index outside heap"
     );
     ensure!(
-        metadata.bytes[start..metadata.heaps.strings.end].contains(&0),
+        metadata.last_string_nul.is_some_and(|last| start <= last),
         "unterminated #Strings value"
     );
     Ok(())
@@ -442,17 +442,15 @@ fn validate_coded(rows: &[u32; 64], coded: Coded, value: u32, required: bool) ->
     Ok(())
 }
 
-/// Parses the #US heap completely and returns every legal token offset.
-/// Offset zero is its sentinel, never a user-string record.
-fn validate_user_heap(metadata: &Metadata<'_>) -> Result<BTreeSet<usize>> {
+fn validate_user_heap(metadata: &Metadata<'_>) -> Result<Vec<usize>> {
     if metadata.heaps.user.start == metadata.heaps.user.end {
-        return Ok(BTreeSet::new());
+        return Ok(Vec::new());
     }
     ensure!(
         metadata.bytes[metadata.heaps.user.start] == 0,
         "#US heap lacks zero sentinel"
     );
-    let mut starts = BTreeSet::new();
+    let mut starts = Vec::new();
     let mut cursor = metadata.heaps.user.start + 1;
     while cursor < metadata.heaps.user.end {
         let record = cursor;
@@ -469,7 +467,7 @@ fn validate_user_heap(metadata: &Metadata<'_>) -> Result<BTreeSet<usize>> {
         ensure!(length % 2 == 1, "invalid #US record length");
         cursor = next.checked_add(length).context("#US record overflow")?;
         ensure!(cursor <= metadata.heaps.user.end, "#US record exceeds heap");
-        starts.insert(record - metadata.heaps.user.start);
+        starts.push(record - metadata.heaps.user.start);
     }
     Ok(starts)
 }
@@ -558,8 +556,7 @@ fn validate_extended_immediate(opcode: u8, code: &[u8], at: usize) -> Result<()>
     Ok(())
 }
 
-/// Validates an IL stream and returns every instruction boundary. It rejects
-/// unknown opcodes and truncated operands.
+#[cfg(test)]
 pub(crate) fn il_boundaries(code: &[u8]) -> Result<Vec<usize>> {
     let mut result = vec![0];
     let mut at = 0usize;
@@ -598,87 +595,14 @@ pub(crate) fn il_boundaries(code: &[u8]) -> Result<Vec<usize>> {
     Ok(result)
 }
 
-fn validate_code_tokens(
-    code: &[u8],
-    rows: &[u32; 64],
-    user_string_starts: &BTreeSet<usize>,
-) -> Result<()> {
-    let mut at = 0usize;
-    while at < code.len() {
-        let opcode = code[at];
-        at += 1;
-        let (extended, width) = if opcode == 0xfe {
-            let ext = *code.get(at).context("truncated two-byte opcode")?;
-            at += 1;
-            (Some(ext), ext_operand(ext)?)
-        } else if opcode == 0x45 {
-            let count = usize::try_from(u32(code, at)?)?;
-            (
-                None,
-                4usize
-                    .checked_add(count.checked_mul(4).context("switch count overflow")?)
-                    .context("switch width overflow")?,
-            )
-        } else {
-            (None, one_operand(opcode)?)
-        };
-        ensure!(
-            at.checked_add(width).is_some_and(|end| end <= code.len()),
-            "truncated IL operand"
-        );
-        if extended.is_none() && width == 4 {
-            let token = u32(code, at)?;
-            match opcode {
-                0x27 | 0x28 | 0x6f | 0x73 => validate_token(rows, token, &[6, 10, 43], false)?,
-                0x29 => validate_token(rows, token, &[17], false)?,
-                0x70
-                | 0x71
-                | 0x74
-                | 0x79
-                | 0x81
-                | 0x8c
-                | 0x8d
-                | 0x8f
-                | 0xa3..=0xa5
-                | 0xc2
-                | 0xc6 => validate_token(rows, token, &[1, 2, 27], false)?,
-                0x7b..=0x80 => validate_token(rows, token, &[4, 10], false)?,
-                0x72 => {
-                    ensure!(
-                        token_table(token) == 0x70
-                            && user_string_starts.contains(&usize::try_from(token & 0x00ff_ffff)?),
-                        "ldstr token is not a #US record start"
-                    );
-                }
-                0xd0 => validate_token(rows, token, &[1, 2, 4, 6, 10, 27, 43], false)?,
-                _ => {}
-            }
-        }
-        if let Some(ext) = extended
-            && width == 4
-        {
-            let token = u32(code, at)?;
-            match ext {
-                0x06 | 0x07 => validate_token(rows, token, &[6, 10, 43], false)?,
-                0x15 | 0x16 | 0x1c => validate_token(rows, token, &[1, 2, 27], false)?,
-                _ => {}
-            }
-        }
-        at += width;
-    }
-    Ok(())
-}
-fn validate_list_starts(values: &[u32], target_rows: u32) -> Result<()> {
+fn validate_list_state(first: u32, last: u32, monotonic: bool, target_rows: u32) -> Result<()> {
     ensure!(
-        values.first() == Some(&1),
+        first == 1,
         "metadata list ownership does not begin at target row one"
     );
+    ensure!(monotonic, "metadata list starts are not monotonic");
     ensure!(
-        values.windows(2).all(|pair| pair[0] <= pair[1]),
-        "metadata list starts are not monotonic"
-    );
-    ensure!(
-        values.iter().all(|start| *start <= target_rows + 1),
+        last <= target_rows + 1,
         "metadata list terminal exceeds target table"
     );
     Ok(())
@@ -715,7 +639,9 @@ fn signed_i32(code: &[u8], at: usize) -> Result<i64> {
 fn method_body_checked(
     image: &[u8],
     offset: usize,
-    rows: Option<(&[u32; 64], &BTreeSet<usize>)>,
+    rows: Option<(&[u32; 64], &[usize])>,
+    boundaries: &mut Vec<usize>,
+    branch_targets: &mut Vec<(i64, bool)>,
 ) -> Result<usize> {
     let first = *bytes(image, offset, 1)?.first().context("method header")?;
     let (code_offset, code_size, more_sections) = match first & 3 {
@@ -743,57 +669,120 @@ fn method_body_checked(
         _ => bail!("invalid method header"),
     };
     let code = bytes(image, code_offset, code_size)?;
-    let boundaries = il_boundaries(code)?;
-    if let Some((table_rows, user)) = rows {
-        validate_code_tokens(code, table_rows, user)?;
-    }
+    boundaries.clear();
+    boundaries.push(0);
+    branch_targets.clear();
     let mut at = 0usize;
     while at < code.len() {
         let opcode = code[at];
-        let start = at;
         at += 1;
-        if opcode == 0x45 {
-            let count = usize::try_from(u32(code, at)?)?;
-            let operands = at + 4;
-            let end = operands
-                .checked_add(count.checked_mul(4).context("switch count overflow")?)
-                .context("switch end")?;
-            for index in 0..count {
-                let target = i64::try_from(end)?
-                    .checked_add(signed_i32(code, operands + index * 4)?)
-                    .context("switch target")?;
-                ensure!(
-                    target >= 0 && boundary(&boundaries, usize::try_from(target)?),
-                    "switch target is not an instruction boundary"
-                );
+        if opcode == 0xfe {
+            let ext = *code.get(at).context("truncated two-byte opcode")?;
+            at += 1;
+            let width = ext_operand(ext)?;
+            ensure!(
+                at.checked_add(width).is_some_and(|end| end <= code.len()),
+                "truncated IL operand"
+            );
+            validate_extended_immediate(ext, code, at)?;
+            if let Some((table_rows, _)) = rows
+                && width == 4
+            {
+                let token = u32(code, at)?;
+                match ext {
+                    0x06 | 0x07 => validate_token(table_rows, token, &[6, 10, 43], false)?,
+                    0x15 | 0x16 | 0x1c => validate_token(table_rows, token, &[1, 2, 27], false)?,
+                    _ => {}
+                }
             }
-            at = end;
+            at += width;
+            boundaries.push(at);
             continue;
         }
-        let width = if opcode == 0xfe {
-            at += 1;
-            ext_operand(*code.get(start + 1).context("truncated two-byte opcode")?)?
-        } else {
-            one_operand(opcode)?
-        };
-        if matches!(opcode, 0x2b..=0x37 | 0xde) {
+        if opcode == 0x45 {
+            ensure!(
+                at.checked_add(4).is_some_and(|end| end <= code.len()),
+                "truncated switch count"
+            );
+            let count = usize::try_from(u32(code, at)?)?;
+            let width = 4usize
+                .checked_add(count.checked_mul(4).context("switch count overflow")?)
+                .context("switch width overflow")?;
+            let end = at.checked_add(width).context("IL cursor overflow")?;
+            ensure!(end <= code.len(), "truncated IL operand");
+            let operands = at + 4;
+            let end_i64 = i64::try_from(end)?;
+            for index in 0..count {
+                let target = end_i64
+                    .checked_add(signed_i32(code, operands + index * 4)?)
+                    .context("switch target")?;
+                branch_targets.push((target, true));
+            }
+            at = end;
+            boundaries.push(at);
+            continue;
+        }
+        let width = one_operand(opcode)?;
+        ensure!(
+            at.checked_add(width).is_some_and(|end| end <= code.len()),
+            "truncated IL operand"
+        );
+        if width == 1 && matches!(opcode, 0x2b..=0x37 | 0xde) {
             let target = i64::try_from(at + 1)?
                 .checked_add(signed_i8(code, at)?)
                 .context("branch target")?;
-            ensure!(
-                target >= 0 && boundary(&boundaries, usize::try_from(target)?),
-                "branch target is not an instruction boundary"
-            );
-        } else if matches!(opcode, 0x38..=0x44 | 0xdd) {
-            let target = i64::try_from(at + 4)?
-                .checked_add(signed_i32(code, at)?)
-                .context("branch target")?;
-            ensure!(
-                target >= 0 && boundary(&boundaries, usize::try_from(target)?),
-                "branch target is not an instruction boundary"
-            );
+            branch_targets.push((target, false));
+        } else if width == 4 {
+            if matches!(opcode, 0x38..=0x44 | 0xdd) {
+                let target = i64::try_from(at + 4)?
+                    .checked_add(signed_i32(code, at)?)
+                    .context("branch target")?;
+                branch_targets.push((target, false));
+            } else if let Some((table_rows, user_string_starts)) = rows {
+                let token = u32(code, at)?;
+                match opcode {
+                    0x27 | 0x28 | 0x6f | 0x73 => {
+                        validate_token(table_rows, token, &[6, 10, 43], false)?
+                    }
+                    0x29 => validate_token(table_rows, token, &[17], false)?,
+                    0x70
+                    | 0x71
+                    | 0x74
+                    | 0x79
+                    | 0x81
+                    | 0x8c
+                    | 0x8d
+                    | 0x8f
+                    | 0xa3..=0xa5
+                    | 0xc2
+                    | 0xc6 => validate_token(table_rows, token, &[1, 2, 27], false)?,
+                    0x7b..=0x80 => validate_token(table_rows, token, &[4, 10], false)?,
+                    0x72 => {
+                        ensure!(
+                            token_table(token) == 0x70
+                                && user_string_starts
+                                    .binary_search(&usize::try_from(token & 0x00ff_ffff)?)
+                                    .is_ok(),
+                            "ldstr token is not a #US record start"
+                        );
+                    }
+                    0xd0 => validate_token(table_rows, token, &[1, 2, 4, 6, 10, 27, 43], false)?,
+                    _ => {}
+                }
+            }
         }
-        at = at.checked_add(width).context("IL cursor overflow")?;
+        at += width;
+        boundaries.push(at);
+    }
+    for &(target, is_switch) in branch_targets.iter() {
+        ensure!(
+            target >= 0 && boundary(boundaries, usize::try_from(target)?),
+            if is_switch {
+                "switch target is not an instruction boundary"
+            } else {
+                "branch target is not an instruction boundary"
+            }
+        );
     }
     let mut end = code_offset.checked_add(code_size).context("method end")?;
     if more_sections {
@@ -851,8 +840,8 @@ fn method_body_checked(
                     let finish = begin.checked_add(length).context("EH range overflow")?;
                     ensure!(
                         finish <= code_size
-                            && boundary(&boundaries, begin)
-                            && boundary(&boundaries, finish),
+                            && boundary(boundaries, begin)
+                            && boundary(boundaries, finish),
                         "EH clause range is not instruction-aligned"
                     );
                 }
@@ -869,7 +858,7 @@ fn method_body_checked(
                         }
                     }
                     1 => ensure!(
-                        boundary(&boundaries, usize::try_from(class_or_filter)?),
+                        boundary(boundaries, usize::try_from(class_or_filter)?),
                         "EH filter is not an instruction boundary"
                     ),
                     _ => ensure!(class_or_filter == 0, "finally/fault EH clause has a token"),
@@ -889,7 +878,7 @@ fn method_body_checked(
 /// additionally supplies metadata rows to validate inline and EH tokens.
 #[cfg(test)]
 pub(crate) fn method_body(image: &[u8], offset: usize) -> Result<()> {
-    method_body_checked(image, offset, None).map(|_| ())
+    method_body_checked(image, offset, None, &mut Vec::new(), &mut Vec::new()).map(|_| ())
 }
 
 fn parse_streams(metadata: &[u8]) -> Result<(Heap, Heap, Heap, Heap, Heap)> {
@@ -993,7 +982,7 @@ pub(crate) fn authenticated_method_defs(
     metadata_rva: usize,
     metadata_size: usize,
     entry_point_token: Option<u32>,
-) -> Result<()> {
+) -> Result<Vec<Range<usize>>> {
     let data = bytes(mapped, metadata_rva, metadata_size)?;
     let (tables, strings, blob, guid, user) = parse_streams(data)?;
     let heaps = Heaps {
@@ -1023,19 +1012,33 @@ pub(crate) fn authenticated_method_defs(
             cursor += 4;
         }
     }
-    let metadata = Metadata { bytes: data, heaps };
+    let last_string_nul = data[strings.start..strings.end]
+        .iter()
+        .rposition(|&byte| byte == 0)
+        .map(|offset| strings.start + offset);
+    let metadata = Metadata {
+        bytes: data,
+        heaps,
+        last_string_nul,
+    };
     let user_string_starts = validate_user_heap(&metadata)?;
-    let mut lists: Vec<(u8, Vec<u32>)> = Vec::new();
-    let mut methods = Vec::<u32>::new();
+    let mut list_state: [Option<(u32, u32, bool)>; 45] = [None; 45];
+    let mut list_order = Vec::<u8>::new();
+    let mut methods = Vec::<u32>::with_capacity(usize::try_from(rows[6])?);
     for table in 0..45usize {
         if rows[table] == 0 {
             continue;
         }
         let schema = TABLES[table];
-        let row_width = schema.iter().try_fold(0usize, |size, column| {
-            size.checked_add(width(*column, &rows, heap_flags))
-                .context("metadata row width overflow")
-        })?;
+        let mut col_widths = [0usize; 16];
+        let mut row_width = 0usize;
+        for (index, &column) in schema.iter().enumerate() {
+            let w = width(column, &rows, heap_flags);
+            col_widths[index] = w;
+            row_width = row_width
+                .checked_add(w)
+                .context("metadata row width overflow")?;
+        }
         let count = usize::try_from(rows[table])?;
         let table_end = cursor
             .checked_add(
@@ -1048,11 +1051,13 @@ pub(crate) fn authenticated_method_defs(
             table_end <= metadata_end,
             "metadata table exceeds #~ stream"
         );
-        for row in 0..count {
-            let mut at = cursor + row * row_width;
-            for column in schema {
-                let value = read_index(data, at, width(*column, &rows, heap_flags))?;
-                match *column {
+        let mut row_at = cursor;
+        for _ in 0..count {
+            let mut at = row_at;
+            for (col_idx, &column) in schema.iter().enumerate() {
+                let w = col_widths[col_idx];
+                let value = read_index(data, at, w)?;
+                match column {
                     Col::U16 | Col::U32 => {}
                     Col::String => validate_string(&metadata, value)?,
                     Col::Guid => validate_guid(&metadata, value)?,
@@ -1066,22 +1071,29 @@ pub(crate) fn authenticated_method_defs(
                             value != 0 && value <= rows[usize::from(target)].saturating_add(1),
                             "list index outside target table"
                         );
-                        if let Some((_, values)) =
-                            lists.iter_mut().find(|(existing, _)| *existing == target)
-                        {
-                            values.push(value);
-                        } else {
-                            lists.push((target, vec![value]));
+                        let slot = &mut list_state[usize::from(target)];
+                        match slot {
+                            Some((_, last, monotonic)) => {
+                                if value < *last {
+                                    *monotonic = false;
+                                }
+                                *last = value;
+                            }
+                            None => {
+                                *slot = Some((value, value, true));
+                                list_order.push(target);
+                            }
                         }
                     }
                     Col::Coded(coded) => validate_coded(&rows, coded, value, false)?,
                     Col::RequiredCoded(coded) => validate_coded(&rows, coded, value, true)?,
                 }
-                if table == 6 && at == cursor + row * row_width {
+                if table == 6 && col_idx == 0 {
                     methods.push(value);
                 }
-                at += width(*column, &rows, heap_flags);
+                at += w;
             }
+            row_at += row_width;
         }
         cursor = table_end;
     }
@@ -1089,8 +1101,10 @@ pub(crate) fn authenticated_method_defs(
         data[cursor..metadata_end].iter().all(|byte| *byte == 0),
         "nonzero trailing bytes in metadata tables stream"
     );
-    for (target, values) in lists {
-        validate_list_starts(&values, rows[usize::from(target)])?;
+    for target in list_order {
+        if let Some((first, last, monotonic)) = list_state[usize::from(target)] {
+            validate_list_state(first, last, monotonic, rows[usize::from(target)])?;
+        }
     }
     ensure!(
         methods.len() == usize::try_from(rows[6])?,
@@ -1114,29 +1128,53 @@ pub(crate) fn authenticated_method_defs(
     let metadata_end = metadata_rva
         .checked_add(metadata_size)
         .context("metadata RVA range overflows")?;
-    let mut spans = Vec::<Range<usize>>::new();
-    for rva in methods {
-        if rva == 0 {
-            continue;
+    let validate_chunk = |chunk: &[u32]| -> Result<Vec<Range<usize>>> {
+        let mut boundaries = Vec::new();
+        let mut branch_targets = Vec::new();
+        let mut local = Vec::with_capacity(chunk.len());
+        for &rva in chunk {
+            if rva == 0 {
+                continue;
+            }
+            let start = usize::try_from(rva)?;
+            let end = method_body_checked(
+                mapped,
+                start,
+                Some((&rows, &user_string_starts)),
+                &mut boundaries,
+                &mut branch_targets,
+            )?;
+            ensure!(
+                end <= metadata_rva || start >= metadata_end,
+                "MethodDef body overlaps CLR metadata"
+            );
+            validate_method_body_section(pe, rva, end)?;
+            local.push(start..end);
         }
-        let start = usize::try_from(rva)?;
-        let start_rva = rva;
-        let end = method_body_checked(mapped, start, Some((&rows, &user_string_starts)))?;
-        ensure!(
-            end <= metadata_rva || start >= metadata_end,
-            "MethodDef body overlaps CLR metadata"
-        );
-        validate_method_body_section(pe, start_rva, end)?;
-        spans.push(start..end);
-    }
-    spans.sort_by_key(|span| (span.start, span.end));
+        Ok(local)
+    };
+    let mut spans = if methods.len() >= 256 {
+        let chunks = methods
+            .par_chunks(256)
+            .map(validate_chunk)
+            .collect::<Result<Vec<_>>>()?;
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for chunk in chunks {
+            merged.extend(chunk);
+        }
+        merged
+    } else {
+        validate_chunk(&methods)?
+    };
+    spans.sort_unstable_by_key(|span| (span.start, span.end));
     ensure!(
         spans
             .windows(2)
             .all(|pair| pair[0] == pair[1] || pair[0].end <= pair[1].start),
         "MethodDef bodies overlap without sharing an exact body"
     );
-    Ok(())
+    Ok(spans)
 }
 
 #[cfg(test)]
@@ -1259,18 +1297,36 @@ mod tests {
         assert!(validate_coded(&[0; 64], TYPE_DEF_OR_REF, 0, false).is_ok());
     }
 
+    fn validate_tiny_code_tokens(
+        code: &[u8],
+        rows: &[u32; 64],
+        user_string_starts: &[usize],
+    ) -> Result<()> {
+        let mut image = Vec::with_capacity(code.len() + 1);
+        image.push(((code.len() as u8) << 2) | 2);
+        image.extend_from_slice(code);
+        method_body_checked(
+            &image,
+            0,
+            Some((rows, user_string_starts)),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .map(|_| ())
+    }
+
     #[test]
     fn validates_refanyval_and_mkrefany_type_tokens() {
         let mut rows = [0; 64];
         rows[1] = 1;
         rows[2] = 1;
-        let user = BTreeSet::new();
+        let user = Vec::new();
         let valid = [0xc2, 1, 0, 0, 2, 0xc6, 1, 0, 0, 1, 0x2a];
         assert_eq!(il_boundaries(&valid).unwrap(), vec![0, 5, 10, 11]);
-        validate_code_tokens(&valid, &rows, &user).unwrap();
+        validate_tiny_code_tokens(&valid, &rows, &user).unwrap();
 
         let invalid = [0xc2, 1, 0, 0, 4];
-        assert!(validate_code_tokens(&invalid, &rows, &user).is_err());
+        assert!(validate_tiny_code_tokens(&invalid, &rows, &user).is_err());
         assert!(il_boundaries(&[0xc4]).is_err());
         assert!(il_boundaries(&[0x77]).is_err());
     }
@@ -1289,11 +1345,12 @@ mod tests {
                     end: bytes.len(),
                 },
             },
+            last_string_nul: None,
         };
         let starts = validate_user_heap(&metadata).unwrap();
-        assert_eq!(starts, BTreeSet::from([1, 5]));
-        validate_code_tokens(&[0x72, 1, 0, 0, 0x70], &[0; 64], &starts).unwrap();
-        assert!(validate_code_tokens(&[0x72, 2, 0, 0, 0x70], &[0; 64], &starts).is_err());
+        assert_eq!(starts, vec![1, 5]);
+        validate_tiny_code_tokens(&[0x72, 1, 0, 0, 0x70], &[0; 64], &starts).unwrap();
+        assert!(validate_tiny_code_tokens(&[0x72, 2, 0, 0, 0x70], &[0; 64], &starts).is_err());
 
         let malformed = [0, 2, 0, 0];
         let metadata = Metadata {
@@ -1307,6 +1364,7 @@ mod tests {
                     end: malformed.len(),
                 },
             },
+            last_string_nul: None,
         };
         assert!(validate_user_heap(&metadata).is_err());
     }
@@ -1325,9 +1383,10 @@ mod tests {
                     end: bytes.len(),
                 },
             },
+            last_string_nul: None,
         };
 
-        assert_eq!(validate_user_heap(&metadata).unwrap(), BTreeSet::from([1]));
+        assert_eq!(validate_user_heap(&metadata).unwrap(), vec![1]);
     }
 
     #[test]
@@ -1344,6 +1403,7 @@ mod tests {
                     end: bytes.len(),
                 },
             },
+            last_string_nul: None,
         };
 
         assert!(validate_user_heap(&metadata).is_err());
@@ -1351,10 +1411,10 @@ mod tests {
 
     #[test]
     fn validates_complete_list_ownership() {
-        validate_list_starts(&[1, 2], 2).unwrap();
-        assert!(validate_list_starts(&[2], 2).is_err());
+        validate_list_state(1, 2, true, 2).unwrap();
+        assert!(validate_list_state(2, 2, true, 2).is_err());
+        assert!(validate_list_state(1, 2, false, 2).is_err());
     }
-
     #[test]
     fn requires_method_bodies_in_executable_sections() {
         validate_method_body_section(&method_test_pe(0x6000_0020), 0x1000, 0x1002).unwrap();

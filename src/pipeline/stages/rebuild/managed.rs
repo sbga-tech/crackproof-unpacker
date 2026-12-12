@@ -59,10 +59,11 @@ struct ClrLayout {
     entry_point_token: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct SourceProfile {
     payload_start: u32,
     clr: ClrLayout,
+    method_spans: Vec<Range<usize>>,
     resource: Option<DataDirectory>,
     debug: Option<DataDirectory>,
 }
@@ -149,9 +150,12 @@ fn validate_subdirectory(
     Ok(())
 }
 
-/// Validates the dynamic COR20/metadata contract without pinning any sample
-/// address, section count, runtime version, or optional managed resource.
-fn validate_clr_container(mapped: &[u8], pe: &Pe, kind: ManagedKind) -> Result<ClrLayout> {
+fn validate_clr_container(
+    mapped: &[u8],
+    pe: &Pe,
+    kind: ManagedKind,
+    verify_methods: bool,
+) -> Result<(ClrLayout, Vec<Range<usize>>)> {
     ensure!(
         pe.is_dll() == kind.is_dll(),
         "managed source kind differs from the selected entry contract"
@@ -235,19 +239,26 @@ fn validate_clr_container(mapped: &[u8], pe: &Pe, kind: ManagedKind) -> Result<C
         );
     }
 
-    crate::pipeline::stages::rebuild::clr::authenticated_method_defs(
-        mapped,
-        pe,
-        usize::try_from(metadata.virtual_address)?,
-        usize::try_from(metadata.size)?,
-        authenticated_entry,
-    )?;
-    Ok(ClrLayout {
-        cor20,
-        metadata,
-        source_flags,
-        entry_point_token,
-    })
+    let method_spans = if verify_methods {
+        crate::pipeline::stages::rebuild::clr::authenticated_method_defs(
+            mapped,
+            pe,
+            usize::try_from(metadata.virtual_address)?,
+            usize::try_from(metadata.size)?,
+            authenticated_entry,
+        )?
+    } else {
+        Vec::new()
+    };
+    Ok((
+        ClrLayout {
+            cor20,
+            metadata,
+            source_flags,
+            entry_point_token,
+        },
+        method_spans,
+    ))
 }
 
 fn directory_entirely_before(directory: DataDirectory, boundary: u32) -> Result<bool> {
@@ -280,7 +291,7 @@ fn authenticate_source(
         pe.directories.len() >= DIRECTORY_COUNT,
         "managed source has fewer than 16 data-directory slots"
     );
-    let clr = validate_clr_container(mapped, pe, kind)?;
+    let (clr, method_spans) = validate_clr_container(mapped, pe, kind, true)?;
     let first = pe
         .sections
         .first()
@@ -370,6 +381,7 @@ fn authenticate_source(
     Ok(SourceProfile {
         payload_start,
         clr,
+        method_spans,
         resource,
         debug,
     })
@@ -735,15 +747,22 @@ fn rewrite_debug_pointers(
     Ok(changed)
 }
 
-fn changed_rva(rva: u32, changes: &[Range<u32>]) -> bool {
-    changes.iter().any(|change| change.contains(&rva))
+fn span_covered_by(ranges: &[Range<u32>], start: u32, end: u32) -> bool {
+    ranges
+        .iter()
+        .any(|span| span.start <= start && end <= span.end)
+}
+
+fn ranges_disjoint_from_sorted(spans: &[Range<usize>], start: usize, end: usize) -> bool {
+    let idx = spans.partition_point(|span| span.end <= start);
+    spans.get(idx).is_none_or(|span| span.start >= end)
 }
 
 fn verify_output(
     output: &[u8],
     mapped: &[u8],
     source_pe: &Pe,
-    source_profile: SourceProfile,
+    source_profile: &SourceProfile,
     source_sections: &[Range<u32>],
     generated: &GeneratedSemanticClrContainer,
     changes: &[Range<u32>],
@@ -831,18 +850,82 @@ fn verify_output(
         source_profile.clr.cor20.virtual_address + 16
             ..source_profile.clr.cor20.virtual_address + 20,
     );
+    permitted_changes.sort_by_key(|span| span.start);
     for span in source_sections {
-        for rva in span.clone() {
-            if changed_rva(rva, &permitted_changes) {
+        let mut cursor = span.start;
+        for change in &permitted_changes {
+            if change.end <= cursor {
                 continue;
             }
-            ensure!(
-                remapped[usize::try_from(rva)?] == mapped[usize::try_from(rva)?],
-                "generated output changes retained source byte at RVA {rva:#x}"
-            );
+            if change.start >= span.end {
+                break;
+            }
+            if cursor < change.start {
+                let start = usize::try_from(cursor)?;
+                let end = usize::try_from(change.start)?;
+                if remapped[start..end] != mapped[start..end] {
+                    let offset = remapped[start..end]
+                        .iter()
+                        .zip(&mapped[start..end])
+                        .position(|(left, right)| left != right)
+                        .unwrap();
+                    bail!(
+                        "generated output changes retained source byte at RVA {:#x}",
+                        cursor + offset as u32
+                    );
+                }
+            }
+            cursor = cursor.max(change.end.min(span.end));
+        }
+        if cursor < span.end {
+            let start = usize::try_from(cursor)?;
+            let end = usize::try_from(span.end)?;
+            if remapped[start..end] != mapped[start..end] {
+                let offset = remapped[start..end]
+                    .iter()
+                    .zip(&mapped[start..end])
+                    .position(|(left, right)| left != right)
+                    .unwrap();
+                bail!(
+                    "generated output changes retained source byte at RVA {:#x}",
+                    cursor + offset as u32
+                );
+            }
         }
     }
-    let rebuilt_clr = validate_clr_container(&remapped, &pe, kind)?;
+    let metadata_span = source_profile
+        .clr
+        .metadata
+        .checked_rva_range()?
+        .expect("authenticated metadata directory is nonempty");
+    let exec_source_spans: Vec<Range<usize>> = pe
+        .sections
+        .iter()
+        .filter(|section| section.characteristics & super::IMAGE_SCN_MEM_EXECUTE != 0)
+        .filter_map(|section| {
+            let sec = section.virtual_range().ok()?;
+            source_sections
+                .iter()
+                .find(|span| span.start >= sec.start && span.end <= sec.end)
+                .map(|span| span.start as usize..span.end as usize)
+        })
+        .collect();
+    let methods_preserved =
+        span_covered_by(source_sections, metadata_span.start, metadata_span.end)
+            && permitted_changes.iter().all(|change| {
+                (change.end <= metadata_span.start || change.start >= metadata_span.end)
+                    && ranges_disjoint_from_sorted(
+                        &source_profile.method_spans,
+                        change.start as usize,
+                        change.end as usize,
+                    )
+            })
+            && source_profile.method_spans.iter().all(|span| {
+                exec_source_spans
+                    .iter()
+                    .any(|exec| exec.start <= span.start && span.end <= exec.end)
+            });
+    let (rebuilt_clr, _) = validate_clr_container(&remapped, &pe, kind, !methods_preserved)?;
     ensure!(
         rebuilt_clr.metadata == source_profile.clr.metadata
             && rebuilt_clr.entry_point_token == source_profile.clr.entry_point_token
@@ -1005,7 +1088,7 @@ pub(crate) fn rebuild_semantic_clr(
         &output,
         mapped,
         pe,
-        source_profile,
+        &source_profile,
         &source_ranges,
         &generated,
         &changed,
