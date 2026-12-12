@@ -1,11 +1,11 @@
 use std::{mem::size_of, ops::Range};
 
-use anyhow::{Context, Result, ensure};
-use tracing::{debug, info, trace};
-
 use crate::pe::Pe;
 use crate::pipeline::cancellation::CancellationToken;
 use crate::pipeline::progress::ProgressMilestones;
+use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
+use tracing::{debug, info, trace};
 
 use crate::pipeline::stages::detect::{
     FamilyEvidence, KonnDescriptor, KonnDescriptorSelectionError,
@@ -132,19 +132,43 @@ fn scan_konn_descriptors_impl(
     };
     let mut matches = Vec::new();
     let mut candidates = 0usize;
-    for file_offset in body_range.start..=last_offset {
-        let completed = u64::try_from(file_offset - body_range.start)
-            .context("KONN scan progress does not fit u64")?;
-        if milestones.should_emit(completed)
-            && let Some(progress) = &mut progress
-        {
-            progress(completed, progress_total)?;
-        }
-        if file_offset & 0x3fff == 0
-            && let Some(cancellation) = cancellation
-        {
-            cancellation.checkpoint()?;
-        }
+    if let Some(cancellation) = cancellation {
+        cancellation.checkpoint()?;
+    }
+    if milestones.should_emit(0)
+        && let Some(progress) = &mut progress
+    {
+        progress(0, progress_total)?;
+    }
+    const KONN_CHUNK_BYTES: usize = 1 << 20;
+    let chunk_starts: Vec<usize> = (body_range.start..=last_offset)
+        .step_by(KONN_CHUNK_BYTES)
+        .collect();
+    let hit_offsets = chunk_starts
+        .par_iter()
+        .map(|&chunk_start| -> Result<Vec<usize>> {
+            if let Some(cancellation) = cancellation {
+                cancellation.checkpoint()?;
+            }
+            let chunk_end = chunk_start
+                .saturating_add(KONN_CHUNK_BYTES - 1)
+                .min(last_offset);
+            let slice = &packed[chunk_start..chunk_end + 8];
+            let mut local = Vec::new();
+            for (delta, window) in slice.windows(8).enumerate() {
+                let first = u32::from_le_bytes(window[..4].try_into().unwrap());
+                let second = u32::from_le_bytes(window[4..8].try_into().unwrap());
+                if second ^ first == KONN_MAGIC {
+                    local.push(chunk_start + delta);
+                }
+            }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(cancellation) = cancellation {
+        cancellation.checkpoint()?;
+    }
+    for file_offset in hit_offsets.into_iter().flatten() {
         let first = u32::from_le_bytes(
             packed[file_offset..file_offset + size_of::<u32>()]
                 .try_into()
@@ -156,12 +180,6 @@ fn scan_konn_descriptors_impl(
                 .try_into()
                 .expect("bounds-checked second KONN word"),
         );
-
-        // This is the decoded KONN magic condition, not a recurrence
-        // round-trip: the recurrence itself is invertible for every input.
-        if second ^ first != KONN_MAGIC {
-            continue;
-        }
         reserve_konn_candidate(&mut candidates)?;
         let mut encrypted_words = [0u32; KONN_WORD_COUNT];
         encrypted_words[0] = first;
