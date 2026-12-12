@@ -47,7 +47,6 @@ pub(crate) struct Probe {
     primary_descriptor_rva: u32,
     stage1_rva: u32,
     stages: Descriptors,
-    base_image: Vec<u8>,
     controller_image: Vec<u8>,
     header_checksum: u32,
 }
@@ -529,17 +528,8 @@ pub(super) fn probe(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let info = match shared::decode_konn_info(source) {
-        Ok(info) => info,
-        Err(_) => return Ok(None),
-    };
-    let bootstrap_image = match shared::materialize_konn_bootstrap(source, &info, cancellation) {
-        Ok(image) => image,
-        Err(_) => return Ok(None),
-    };
-    let mut controller_image = bootstrap_image;
-    let base_image = match root_header::output_image(source, &info) {
-        Ok(image) => image,
+    let (info, bootstrap_image) = match shared::cached_konn_bootstrap(source, cancellation) {
+        Ok(cached) => cached,
         Err(_) => return Ok(None),
     };
     let root_rva = match add_rva(info[6], ROOT_FROM_KONN_SHELL_END, "native root") {
@@ -547,11 +537,12 @@ pub(super) fn probe(
         Err(_) => return Ok(None),
     };
     if !matches!(
-        root_is_well_formed(&controller_image, &info, root_rva),
+        root_is_well_formed(bootstrap_image, &info, root_rva),
         Ok(true)
     ) {
         return Ok(None);
     }
+    let mut controller_image = bootstrap_image.to_vec();
 
     root_header::prepare(&mut controller_image, source, root_rva, 0)?;
     let table = crc32_table();
@@ -611,7 +602,6 @@ pub(super) fn probe(
         primary_descriptor_rva,
         stage1_rva: primary.source,
         stages,
-        base_image,
         controller_image,
         header_checksum,
     }))
@@ -629,13 +619,13 @@ pub(super) fn recover(
         primary_descriptor_rva,
         stage1_rva,
         stages,
-        base_image,
         mut controller_image,
         header_checksum,
     } = probe;
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
+    let base_image = root_header::output_image(source, &info)?;
     let Descriptors {
         descriptor: stage2_descriptor_rva,
         pairs: checksum_base_rva,

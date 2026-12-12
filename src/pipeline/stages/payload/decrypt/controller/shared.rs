@@ -170,6 +170,19 @@ pub(super) fn materialize_konn_bootstrap(
     Ok(image)
 }
 
+pub(super) fn cached_konn_bootstrap<'a>(
+    source: &'a BoundPayloadSource<'_>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(KonnInfo, &'a [u8])> {
+    if let Some((info, image)) = source.konn_bootstrap.get() {
+        return Ok((*info, image.as_slice()));
+    }
+    let info = decode_konn_info(source)?;
+    let image = materialize_konn_bootstrap(source, &info, cancellation)?;
+    let (info, image) = source.konn_bootstrap.get_or_init(|| (info, image));
+    Ok((*info, image.as_slice()))
+}
+
 pub(super) fn checksum_descriptor(image: &[u8], offset: usize, table: &[u32; 256]) -> Result<u32> {
     let start = read_u32(image, offset)?;
     let length = read_u32(image, offset + 4)?;

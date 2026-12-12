@@ -27,7 +27,6 @@ const ROOT_CONTROL_FROM_INFO6: u32 = 0x15b8;
 pub(crate) struct Probe {
     info: KonnInfo,
     image: Vec<u8>,
-    base_image: Vec<u8>,
     root_rva: u32,
     extra: u32,
     root_checksum: u32,
@@ -160,19 +159,18 @@ pub(super) fn probe(
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<Probe>> {
     let attempt = || -> Result<Option<Probe>> {
-        let info = shared::decode_konn_info(source)?;
-        let mut image = shared::materialize_konn_bootstrap(source, &info, cancellation)?;
+        let (info, bootstrap_image) = shared::cached_konn_bootstrap(source, cancellation)?;
         let Some((root_rva, extra)) = add_rva(info[6], ROOT_CONTROL_FROM_INFO6, "stage5 root")
             .ok()
-            .filter(|&root| matches!(root_matches(&image, &info, root), Ok(true)))
+            .filter(|&root| matches!(root_matches(bootstrap_image, &info, root), Ok(true)))
             .map(|root| (root, 0u32))
             .or_else(|| {
                 let controller_end = info[3].checked_add(info[5])?;
-                root_header::find_root(&image, &info, 8, |root| {
+                root_header::find_root(bootstrap_image, &info, 8, |root| {
                     add_rva(root, root_header::PRIMARY_DESCRIPTOR + 8, "stage5 primary")
                         .ok()
                         .and_then(|at| {
-                            checked_source_dword_stage(&image, at, "stage5 primary").ok()
+                            checked_source_dword_stage(bootstrap_image, at, "stage5 primary").ok()
                         })
                         .is_some_and(|stage| {
                             stage.source >= info[3]
@@ -187,7 +185,7 @@ pub(super) fn probe(
         else {
             return Ok(None);
         };
-        let base_image = root_header::output_image(source, &info)?;
+        let mut image = bootstrap_image.to_vec();
         root_header::prepare(&mut image, source, root_rva, extra as usize)?;
         let table = crc32_table();
         let slot = |relative| add_rva(root_rva, relative, "stage5 root field");
@@ -213,7 +211,6 @@ pub(super) fn probe(
         Ok(Some(Probe {
             info,
             image,
-            base_image,
             root_rva,
             extra,
             root_checksum,
@@ -238,13 +235,13 @@ pub(super) fn recover(
     let Probe {
         info,
         mut image,
-        base_image,
         root_rva,
         extra,
         root_checksum,
         primary_checksum,
         primary_literal,
     } = probe;
+    let base_image = root_header::output_image(source, &info)?;
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }

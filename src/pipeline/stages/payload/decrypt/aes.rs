@@ -329,16 +329,36 @@ impl Aes256CbcDecryptor {
 
     pub(crate) fn decrypt_full_blocks_in_place(&self, data: &mut [u8]) {
         let mut previous = [0u8; 16];
-        let complete_length = data.len() & !0x0f;
-        for bytes in data[..complete_length].chunks_exact_mut(16) {
-            let ciphertext: [u8; 16] = bytes
-                .try_into()
-                .expect("AES-CBC chunk is exactly one block");
-            self.cipher
-                .decrypt_block(Block::<Aes256>::from_mut_slice(bytes));
-            for (byte, previous_ciphertext_byte) in bytes.iter_mut().zip(previous) {
-                *byte ^= previous_ciphertext_byte;
+        let (blocks, _) = data.as_chunks_mut::<16>();
+        let mut index = 0usize;
+        while index + 8 <= blocks.len() {
+            let mut ciphertext = [[0u8; 16]; 8];
+            let mut batch = [Block::<Aes256>::default(); 8];
+            for lane in 0..8 {
+                ciphertext[lane] = blocks[index + lane];
+                batch[lane] = ciphertext[lane].into();
             }
+            self.cipher.decrypt_blocks(&mut batch);
+            for lane in 0..8 {
+                let prev = if lane == 0 {
+                    previous
+                } else {
+                    ciphertext[lane - 1]
+                };
+                let decrypted: [u8; 16] = batch[lane].into();
+                let plain = u128::from_ne_bytes(decrypted) ^ u128::from_ne_bytes(prev);
+                blocks[index + lane] = plain.to_ne_bytes();
+            }
+            previous = ciphertext[7];
+            index += 8;
+        }
+        for block in &mut blocks[index..] {
+            let ciphertext = *block;
+            let mut single = Block::<Aes256>::from(ciphertext);
+            self.cipher.decrypt_block(&mut single);
+            let decrypted: [u8; 16] = single.into();
+            let plain = u128::from_ne_bytes(decrypted) ^ u128::from_ne_bytes(previous);
+            *block = plain.to_ne_bytes();
             previous = ciphertext;
         }
     }

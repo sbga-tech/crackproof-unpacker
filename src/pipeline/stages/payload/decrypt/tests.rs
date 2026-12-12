@@ -49,6 +49,7 @@ fn bound_fixture_source<'a>(packed: &'a [u8], pe: &'a Pe) -> BoundPayloadSource<
         source_start,
         stream,
         outer,
+        konn_bootstrap: std::sync::OnceLock::new(),
     }
 }
 fn controller_registration(

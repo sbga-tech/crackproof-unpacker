@@ -30,7 +30,6 @@ use super::{
 pub(crate) struct Probe {
     info: KonnInfo,
     root: u32,
-    base_image: Vec<u8>,
     controller_image: Vec<u8>,
     header_checksum: u32,
     primary_checksum: u32,
@@ -248,20 +247,24 @@ pub(super) fn probe(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let info = match shared::decode_konn_info(source) {
-        Ok(info) => info,
+    let (info, bootstrap_image) = match shared::cached_konn_bootstrap(source, cancellation) {
+        Ok(cached) => cached,
         Err(_) => return Ok(None),
     };
-    let bootstrap_image = match shared::materialize_konn_bootstrap(source, &info, cancellation) {
-        Ok(image) => image,
-        Err(_) => return Ok(None),
+    let Some(root) = root_header::find_root(bootstrap_image, &info, 0, |root| {
+        let relative = root.wrapping_sub(info[6]);
+        relative != 0x1a58
+            && relative != 0x1a38
+            && matches!(root_is_well_formed(bootstrap_image, &info, root), Ok(true))
+    }) else {
+        return Ok(None);
     };
-    let mut base_image = match source.pe.map_image(source.packed) {
+    let mut controller_image = match source.pe.map_image(source.packed) {
         Ok(image) => image,
         Err(_) => return Ok(None),
     };
     let controller_range = match range(
-        &base_image,
+        &controller_image,
         info[3],
         info[5],
         "native controller bootstrap range",
@@ -269,23 +272,7 @@ pub(super) fn probe(
         Ok(range) => range,
         Err(_) => return Ok(None),
     };
-    base_image[controller_range.clone()].copy_from_slice(&bootstrap_image[controller_range]);
-    let mut controller_image = base_image.clone();
-    let output_image = match root_header::output_image(source, &info) {
-        Ok(image) => image,
-        Err(_) => return Ok(None),
-    };
-    let Some(root) = root_header::find_root(&controller_image, &info, 0, |root| {
-        let relative = root.wrapping_sub(info[6]);
-        relative != 0x1a58
-            && relative != 0x1a38
-            && matches!(
-                root_is_well_formed(&controller_image, &info, root),
-                Ok(true)
-            )
-    }) else {
-        return Ok(None);
-    };
+    controller_image[controller_range.clone()].copy_from_slice(&bootstrap_image[controller_range]);
     if root_header::prepare(&mut controller_image, source, root, 0).is_err() {
         return Ok(None);
     }
@@ -323,7 +310,6 @@ pub(super) fn probe(
     Ok(Some(Probe {
         info,
         root,
-        base_image: output_image,
         controller_image,
         header_checksum,
         primary_checksum,
@@ -339,12 +325,12 @@ pub(super) fn recover(
     let Probe {
         info,
         root,
-        base_image: output_image,
         controller_image: mut base_image,
         header_checksum,
         primary_checksum,
         primary_literal,
     } = probe;
+    let output_image = root_header::output_image(source, &info)?;
     let primary_descriptor = add_rva(
         root,
         root_header::PRIMARY_DESCRIPTOR,

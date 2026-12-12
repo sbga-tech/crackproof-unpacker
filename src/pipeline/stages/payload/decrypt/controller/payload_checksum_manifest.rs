@@ -73,7 +73,6 @@ const TERMINAL_KIND: [u8; 8] = [0, 0, 0, 0x40, 1, 0, 0, 0];
 /// State established by a bounded KONN-root probe.
 pub(crate) struct Probe {
     info: KonnInfo,
-    base_image: Vec<u8>,
     controller_image: Vec<u8>,
     root_rva: u32,
     header_checksum: u32,
@@ -587,13 +586,13 @@ pub(super) fn probe(
         cancellation.checkpoint()?;
     }
 
-    let info = match shared::decode_konn_info(source) {
-        Ok(info) => info,
+    let (info, bootstrap_image) = match shared::cached_konn_bootstrap(source, cancellation) {
+        Ok(cached) => cached,
         Err(_) => return Ok(None),
     };
-    let bootstrap_image = match shared::materialize_konn_bootstrap(source, &info, cancellation) {
-        Ok(image) => image,
-        Err(_) => return Ok(None),
+    let root_rva = match add_rva(info[6], ROOT_FROM_KONN_SOURCE, "root control block") {
+        Ok(root) if matches!(root_is_well_formed(bootstrap_image, &info, root), Ok(true)) => root,
+        _ => return Ok(None),
     };
     let mut controller_image = match source.pe.map_image(source.packed) {
         Ok(image) => image,
@@ -609,37 +608,6 @@ pub(super) fn probe(
         Err(_) => return Ok(None),
     };
     controller_image[controller_range.clone()].copy_from_slice(&bootstrap_image[controller_range]);
-
-    let mut base_image = match source.pe.map_image(source.packed) {
-        Ok(image) => image,
-        Err(_) => return Ok(None),
-    };
-    let outer_length = match u32::try_from(source.outer.len()) {
-        Ok(length) if length == info[5] => length,
-        _ => return Ok(None),
-    };
-    let output_outer = match range(
-        &base_image,
-        source.bootstrap.destination_rva,
-        outer_length,
-        "output bootstrap range",
-    ) {
-        Ok(range) => range,
-        Err(_) => return Ok(None),
-    };
-    base_image[output_outer].copy_from_slice(source.outer.as_slice());
-
-    let root_rva = match add_rva(info[6], ROOT_FROM_KONN_SOURCE, "root control block") {
-        Ok(root)
-            if matches!(
-                root_is_well_formed(&controller_image, &info, root),
-                Ok(true)
-            ) =>
-        {
-            root
-        }
-        _ => return Ok(None),
-    };
     let offsets = [8, 4, 40, 44].map(|at| rva_offset(root_rva, at, "root header control"));
     if super::root_header::prepare_directories(&mut controller_image, source, offsets).is_err() {
         return Ok(None);
@@ -669,7 +637,6 @@ pub(super) fn probe(
 
     Ok(Some(Probe {
         info,
-        base_image,
         controller_image,
         root_rva,
         header_checksum,
@@ -686,7 +653,6 @@ pub(super) fn recover(
 ) -> Result<Proposal> {
     let Probe {
         info,
-        base_image,
         mut controller_image,
         root_rva,
         header_checksum,
@@ -696,7 +662,7 @@ pub(super) fn recover(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-
+    let base_image = root_header::output_image(source, &info)?;
     let table = crc32_table();
     let primary_descriptor_rva = add_rva(
         root_rva,

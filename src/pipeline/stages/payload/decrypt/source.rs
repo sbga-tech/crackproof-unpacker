@@ -1,4 +1,4 @@
-use std::{mem::size_of, ops::Range};
+use std::{mem::size_of, ops::Range, sync::OnceLock};
 
 use anyhow::{Context, Result, ensure};
 
@@ -30,6 +30,7 @@ pub(crate) struct BoundPayloadSource<'a> {
     pub(super) source_start: usize,
     pub(super) stream: PayloadStreamProvenance,
     pub(super) outer: Vec<u8>,
+    pub(super) konn_bootstrap: OnceLock<([u32; 8], Vec<u8>)>,
 }
 
 pub(super) fn derive_payload_stream_provenance(
@@ -108,5 +109,6 @@ pub(crate) fn bind_payload_source<'a>(
         source_start,
         stream,
         outer,
+        konn_bootstrap: OnceLock::new(),
     })
 }

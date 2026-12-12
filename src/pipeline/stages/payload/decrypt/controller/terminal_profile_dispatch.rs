@@ -46,7 +46,6 @@ pub(super) enum Profile {
 pub(crate) struct Probe {
     info: KonnInfo,
     root_rva: u32,
-    base_image: Vec<u8>,
     controller_image: Vec<u8>,
     header_checksum: u32,
     primary_checksum: u32,
@@ -438,23 +437,19 @@ pub(super) fn probe(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let info = match shared::decode_konn_info(source) {
-        Ok(info) => info,
-        Err(_) => return Ok(None),
-    };
-    let mut controller_image = match shared::materialize_konn_bootstrap(source, &info, cancellation)
-    {
-        Ok(image) => image,
+    let (info, bootstrap_image) = match shared::cached_konn_bootstrap(source, cancellation) {
+        Ok(cached) => cached,
         Err(error) if error.downcast_ref::<Cancelled>().is_some() => return Err(error),
         Err(_) => return Ok(None),
     };
     let Some(root_rva) =
-        root_header::find_root(&controller_image, &info, ROOT_LAYOUT_EXTRA, |root| {
-            root_is_well_formed(&controller_image, &info, root).is_ok()
+        root_header::find_root(bootstrap_image, &info, ROOT_LAYOUT_EXTRA, |root| {
+            root_is_well_formed(bootstrap_image, &info, root).is_ok()
         })
     else {
         return Ok(None);
     };
+    let mut controller_image = bootstrap_image.to_vec();
     root_header::prepare(
         &mut controller_image,
         source,
@@ -490,11 +485,9 @@ pub(super) fn probe(
             "PE64 EXE terminal-profile-dispatch primary literal",
         )?,
     )?;
-    let base_image = root_header::output_image(source, &info)?;
     Ok(Some(Probe {
         info,
         root_rva,
-        base_image,
         controller_image,
         header_checksum,
         primary_checksum,
@@ -511,13 +504,12 @@ pub(super) fn recover(
     let Probe {
         info,
         root_rva,
-        base_image,
         mut controller_image,
         header_checksum,
         primary_checksum,
         primary_literal,
     } = probe;
-
+    let base_image = root_header::output_image(source, &info)?;
     let stage1_descriptor_rva = root_slot(
         root_rva,
         root_header::PRIMARY_DESCRIPTOR + ROOT_LAYOUT_EXTRA,

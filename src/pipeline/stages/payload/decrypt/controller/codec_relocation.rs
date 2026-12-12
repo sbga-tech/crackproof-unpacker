@@ -606,15 +606,31 @@ pub(super) fn probe(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let info = shared::decode_konn_info(source)
+    let (info, bootstrap_image) = shared::cached_konn_bootstrap(source, cancellation)
         .context("probing PE32+/AMD64 DLL descriptor-payload controller")?;
-    let image = shared::materialize_konn_bootstrap(source, &info, cancellation)?;
+    let root_rva = add_rva(info[6], ROOT_CONTROL_RELATIVE, "root control")?;
+    let primary_descriptor = descriptor_at(
+        bootstrap_image,
+        root_rva,
+        root_header::PRIMARY_DESCRIPTOR,
+        "primary descriptor",
+    )?;
+    ensure!(
+        primary_descriptor.source_length != 0 && primary_descriptor.source_length.is_multiple_of(4),
+        "DLL primary descriptor is empty or unaligned"
+    );
+    checked_range(
+        bootstrap_image.len(),
+        primary_descriptor.source,
+        primary_descriptor.source_length,
+        "DLL primary descriptor source",
+    )?;
     let probe = probe_rooted(
         source,
         RootedController {
             anchor_rva: info[6],
             info,
-            image,
+            image: bootstrap_image.to_vec(),
         },
         cancellation,
     )?;
