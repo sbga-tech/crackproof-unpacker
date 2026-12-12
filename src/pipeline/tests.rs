@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "private-fixtures")]
 use sha2::Digest as _;
 
 use crate::pe::{DataDirectory, IMAGE_DIRECTORY_ENTRY_SECURITY, Machine, Section};
@@ -42,11 +43,13 @@ impl Observer for RecordingObserver {
     }
 }
 
+#[cfg(feature = "private-fixtures")]
 struct CancelOnDetectionProgress<'a> {
     recording: RecordingObserver,
     cancellation: &'a CancellationToken,
 }
 
+#[cfg(feature = "private-fixtures")]
 impl Observer for CancelOnDetectionProgress<'_> {
     fn observe(&mut self, event: StateEvent<'_>) -> std::io::Result<()> {
         if matches!(
@@ -126,6 +129,7 @@ fn invalid_pe_fails_at_the_typed_input_boundary() {
     assert!(observer.failure_had_input_artifact);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn typed_route_cancellation_is_reported_as_cancelled() {
     let directory = tempfile::tempdir().unwrap();
@@ -148,6 +152,7 @@ fn typed_route_cancellation_is_reported_as_cancelled() {
     assert_eq!(failure.failure.reason, FailureReason::Cancelled);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn pipeline_falls_back_to_evidence_search_after_all_controllers_reject() {
     let input =
@@ -201,6 +206,7 @@ fn pipeline_falls_back_to_evidence_search_after_all_controllers_reject() {
     assert!(!artifact.written);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn reconstructs_polymorphic_shell_directory_manifest_controller_fixture() {
     let input =
@@ -360,6 +366,7 @@ fn reconstructs_polymorphic_shell_directory_manifest_controller_fixture() {
     assert_eq!(observer.terminal_events, 1);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn pe32plus_controller_preserves_managed_import_and_clr_state() {
     let input =
@@ -409,6 +416,7 @@ fn pe32plus_controller_preserves_managed_import_and_clr_state() {
     assert!(!artifact.written);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn terminal_profile_dispatch_preserves_managed_executable_imports() {
     let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packed/am/sgxsegaboot.exe");
@@ -451,6 +459,7 @@ fn terminal_profile_dispatch_preserves_managed_executable_imports() {
     assert!(!artifact.written);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn codec_operation_dispatch_controller_recovers_chusan_with_typed_telemetry() {
     let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packed/chusanApp_2.25.exe");
@@ -1013,6 +1022,7 @@ fn descriptor_detection_selects_one_structurally_valid_konn_record() {
     assert_eq!(family.descriptor.file_offset, 0x20);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn input_identity_cannot_short_circuit_generic_detection() {
     for relative in [

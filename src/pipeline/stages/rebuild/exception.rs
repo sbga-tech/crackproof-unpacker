@@ -50,7 +50,9 @@ pub(super) fn recover_exception_directory(
     )
     .context("exception directory is not section-backed")?;
     let leading_zero_records = bytes
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .take_while(|record| record.iter().all(|byte| *byte == 0))
         .count();
     let skipped = u32::try_from(leading_zero_records)?

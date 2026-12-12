@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.96"
 publish = false
 
+[features]
+private-fixtures = []
+
 [dependencies]
 aes = "0.8"
 anyhow = "1.0"

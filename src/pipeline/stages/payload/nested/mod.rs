@@ -262,11 +262,11 @@ pub(super) fn decode_nested_dword_stage(
     }
     let mut decoded = outer.get(range)?.to_vec();
     let mut key = initial_key;
-    for (index, bytes) in decoded.chunks_exact_mut(size_of::<u32>()).enumerate() {
+    for (index, bytes) in decoded.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let index = u32::try_from(index).ok()?;
-        let ciphertext = u32::from_le_bytes(bytes.try_into().ok()?);
+        let ciphertext = u32::from_le_bytes(*bytes);
         let plaintext = (ciphertext ^ key).rotate_right(shift).wrapping_sub(index);
-        bytes.copy_from_slice(&plaintext.to_le_bytes());
+        *bytes = plaintext.to_le_bytes();
         key = key.wrapping_add(index);
     }
     Some(decoded)
@@ -983,8 +983,8 @@ fn nested_scalar_candidates(
         }
     }
 
-    for pointer_bytes in staged_outer[stage_range.clone()].chunks_exact(size_of::<u32>()) {
-        let pointer = u32::from_le_bytes(pointer_bytes.try_into().expect("dword chunk"));
+    for &pointer_bytes in staged_outer[stage_range.clone()].as_chunks::<4>().0 {
+        let pointer = u32::from_le_bytes(pointer_bytes);
         let relocated = u64::from(pointer)
             .checked_sub(image_base)
             .and_then(|value| u32::try_from(value).ok());
@@ -1016,8 +1016,8 @@ fn nested_scalar_candidates(
         let mut output_words = 0usize;
         for range in output_ranges.iter().rev() {
             let mut previous = None;
-            for bytes in staged_outer[range.clone()].chunks_exact(size_of::<u32>()) {
-                let value = u32::from_le_bytes(bytes.try_into().expect("dword chunk"));
+            for &bytes in staged_outer[range.clone()].as_chunks::<4>().0 {
+                let value = u32::from_le_bytes(bytes);
                 push_nested_adjacent_scalar_variants(&mut values, &mut seen, &mut previous, value)?;
                 output_words += 1;
                 if output_words >= MAX_NESTED_CONTEXT_WORDS {
@@ -1044,15 +1044,22 @@ pub(crate) fn nested_transform_dwords_into(
         "nested dword transform buffers differ in length"
     );
     let transformed_len = source.len() - source.len() % size_of::<u32>();
-    for (index, (source, destination)) in source[..transformed_len]
-        .chunks_exact(size_of::<u32>())
-        .zip(destination[..transformed_len].chunks_exact_mut(size_of::<u32>()))
+    for (index, (&source, destination)) in source[..transformed_len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(
+            destination[..transformed_len]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut(),
+        )
         .enumerate()
     {
         let index = index as u32;
-        let ciphertext = u32::from_le_bytes(source.try_into().expect("dword chunk"));
+        let ciphertext = u32::from_le_bytes(source);
         let plaintext = (ciphertext ^ key).rotate_right(shift).wrapping_sub(index);
-        destination.copy_from_slice(&plaintext.to_le_bytes());
+        *destination = plaintext.to_le_bytes();
         key = key.wrapping_add(index);
     }
     destination[transformed_len..].copy_from_slice(&source[transformed_len..]);

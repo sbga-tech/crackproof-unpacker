@@ -1110,7 +1110,7 @@ pub(crate) fn rebuild_semantic_clr(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "private-fixtures"))]
 mod tests {
     use super::*;
 

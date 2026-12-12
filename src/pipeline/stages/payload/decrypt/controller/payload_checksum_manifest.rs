@@ -276,18 +276,14 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root: u32) -> Result<bool>
         Ok(stage) => stage,
         Err(_) => return Ok(false),
     };
-    if header_first.source_length == 0
-        || range(
+    Ok(header_first.source_length != 0
+        && range(
             image,
             header_first.source,
             header_first.source_length,
             "root header checksum input",
         )
-        .is_err()
-    {
-        return Ok(false);
-    }
-    Ok(true)
+        .is_ok())
 }
 
 fn header_checksum(
@@ -347,16 +343,16 @@ fn decrypt_native_dwords(
         stage.source_length,
         "native dword stage",
     )?;
-    for (index, word) in image[source].chunks_exact_mut(4).enumerate() {
+    for (index, word) in image[source].as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if index & 0x3fff == 0
             && let Some(cancellation) = cancellation
         {
             cancellation.checkpoint()?;
         }
-        let ciphertext = u32::from_le_bytes(word.try_into().expect("dword-aligned stage chunk"));
+        let ciphertext = u32::from_le_bytes(*word);
         let index = u32::try_from(index).context("native dword index exceeds u32")?;
         let plaintext = (ciphertext ^ key).rotate_left(rotation).wrapping_sub(index);
-        word.copy_from_slice(&plaintext.to_le_bytes());
+        *word = plaintext.to_le_bytes();
         key = key.wrapping_add(index);
     }
     Ok(stage)

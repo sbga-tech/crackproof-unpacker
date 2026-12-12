@@ -923,7 +923,7 @@ mod nested_replay_parallel_tests {
 
     fn root_literal_table(literal: u8) -> Vec<u8> {
         let mut table = vec![0; CUSTOM_DECODER_ROOT_NODES * CUSTOM_DECODER_NODE_SIZE];
-        for node in table.chunks_exact_mut(CUSTOM_DECODER_NODE_SIZE) {
+        for node in table.as_chunks_mut::<CUSTOM_DECODER_NODE_SIZE>().0 {
             node[..2].copy_from_slice(&(0x8000u16 | u16::from(literal)).to_le_bytes());
             node[2] = 4;
         }

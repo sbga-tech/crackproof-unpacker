@@ -94,8 +94,11 @@ const BREAKPOINTS: [u8; WITNESS_SIZE] = [0xcc; WITNESS_SIZE];
 
 fn breakpoint_edits(window: &[u8]) -> Option<[(usize, u8); WITNESS_BLOCKS]> {
     let mut edits = [(0, 0); WITNESS_BLOCKS];
-    for (edit, block) in edits.iter_mut().zip(window.chunks_exact(SPARSE_BLOCK_SIZE)) {
-        let diff = u128::from_le_bytes(block.try_into().unwrap()) ^ u128::from_le_bytes([0xcc; 16]);
+    for (edit, &block) in edits
+        .iter_mut()
+        .zip(window.as_chunks::<SPARSE_BLOCK_SIZE>().0)
+    {
+        let diff = u128::from_le_bytes(block) ^ u128::from_le_bytes([0xcc; 16]);
         if diff == 0 {
             return None;
         }
@@ -142,11 +145,11 @@ pub(super) fn page_evidence(mapped: &[u8], pe: &Pe) -> Result<PageEvidence> {
     let mut supported = 0u64;
     let mut pages = 0;
     let mut plain = false;
-    for (page_index, page) in bytes.chunks_exact(SPARSE_PAGE_SIZE).enumerate() {
+    for (page_index, page) in bytes.as_chunks::<SPARSE_PAGE_SIZE>().0.iter().enumerate() {
         let rva = start + page_index * SPARSE_PAGE_SIZE;
         let mut page_supports = false;
-        for (index, window) in page.chunks_exact(WITNESS_SIZE).enumerate() {
-            if !plain && window == BREAKPOINTS {
+        for (index, window) in page.as_chunks::<WITNESS_SIZE>().0.iter().enumerate() {
+            if !plain && window == &BREAKPOINTS {
                 plain = true;
             }
             if index == 0 {

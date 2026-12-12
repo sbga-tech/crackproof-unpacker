@@ -67,13 +67,14 @@ pub(crate) fn derive_outer_source(
         .key
         .wrapping_sub(prefix_length_u32)
         .wrapping_sub(1);
-    for (word_index, bytes) in output[..encrypted_prefix].chunks_exact_mut(4).enumerate() {
-        let ciphertext = u32::from_le_bytes(
-            (*bytes)
-                .try_into()
-                .expect("dword-aligned encrypted prefix chunk"),
-        );
-        bytes.copy_from_slice(&(ciphertext ^ state).to_le_bytes());
+    for (word_index, bytes) in output[..encrypted_prefix]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let ciphertext = u32::from_le_bytes(*bytes);
+        *bytes = (ciphertext ^ state).to_le_bytes();
         let index = u32::try_from(word_index).context("outer decrypt word index overflows u32")?;
         state = state.wrapping_add(ciphertext).wrapping_add(index) ^ index.wrapping_mul(index);
     }

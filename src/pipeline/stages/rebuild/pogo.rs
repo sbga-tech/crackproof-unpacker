@@ -1092,10 +1092,10 @@ mod tests {
         }
         mapped[0x3008..0x300a].copy_from_slice(&0xa800u16.to_le_bytes());
         mapped[0x1800..0x1808].copy_from_slice(&(pe.image_base + 0x1600).to_le_bytes());
-        let destinations = [0x1000..0x3200];
+        let destinations = std::slice::from_ref(&(0x1000..0x3200));
         let records = [0x1000..0x3000, 0x3000..0x3200];
         let recover = |bytes: &[u8], records: &[Range<u32>]| {
-            relocation_after_resources(bytes, &pe, &destinations, records)
+            relocation_after_resources(bytes, &pe, destinations, records)
         };
         assert_eq!(
             recover(&mapped, &records).unwrap(),
@@ -1104,7 +1104,7 @@ mod tests {
                 size: 12
             })
         );
-        assert_eq!(recover(&mapped, &destinations).unwrap(), None);
+        assert_eq!(recover(&mapped, destinations).unwrap(), None);
         mapped[0x300c] = 1;
         assert!(recover(&mapped, &records).is_err());
     }

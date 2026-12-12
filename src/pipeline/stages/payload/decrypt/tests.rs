@@ -1,12 +1,14 @@
+#[cfg(feature = "private-fixtures")]
 use sha2::Digest;
 use std::ops::Range;
 
 use super::decoder::CustomDecoderSource;
 use super::replay::NestedTransformedSource;
+#[cfg(feature = "private-fixtures")]
 use super::router::{ProviderPolicy, recover_payload_with_policy};
-use super::source::{
-    BoundPayloadSource, PayloadStreamProvenance, derive_payload_stream_provenance,
-};
+#[cfg(feature = "private-fixtures")]
+use super::source::BoundPayloadSource;
+use super::source::{PayloadStreamProvenance, derive_payload_stream_provenance};
 use super::*;
 use crate::pe::{DataDirectory, IMAGE_SCN_MEM_EXECUTE, Machine, Pe, Section};
 use crate::pipeline::stages::payload::bootstrap::{
@@ -31,6 +33,7 @@ fn lfsr_encode_program(program: &[u8]) -> [u8; MAX_AL_PROGRAM_BYTES] {
     lfsr_decode_program(&plaintext)
 }
 
+#[cfg(feature = "private-fixtures")]
 fn bound_fixture_source<'a>(packed: &'a [u8], pe: &'a Pe) -> BoundPayloadSource<'a> {
     let family = crate::pipeline::stages::detect::detect_family(packed, pe).unwrap();
     let bootstrap = PackedBootstrap::from(&family.descriptor);
@@ -51,6 +54,7 @@ fn bound_fixture_source<'a>(packed: &'a [u8], pe: &'a Pe) -> BoundPayloadSource<
         konn_bootstrap: std::sync::OnceLock::new(),
     }
 }
+#[cfg(feature = "private-fixtures")]
 fn controller_registration(
     kind: crate::pipeline::outcome::ControllerKind,
 ) -> super::controller::ControllerRegistration {
@@ -60,6 +64,7 @@ fn controller_registration(
         .expect("controller kind must have one registration")
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn controller_probe_propagates_preexisting_cancellation_before_nonapplicability() {
     let packed = include_bytes!("../../../../../packed/maimai_SDEY_1.99.exe");
@@ -85,6 +90,7 @@ fn controller_probe_propagates_preexisting_cancellation_before_nonapplicability(
     );
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn automatic_routing_wraps_preexisting_cancellation_with_route_diagnostics() {
     let packed = include_bytes!("../../../../../packed/sddt160/chiffre.dll");
@@ -108,6 +114,7 @@ fn automatic_routing_wraps_preexisting_cancellation_with_route_diagnostics() {
             .is_some()
     }));
 }
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn automatic_routing_prefers_authenticated_controller_over_evidence_search() {
     let packed = include_bytes!("../../../../../packed/chusanApp_2.25.exe");
@@ -146,6 +153,7 @@ fn automatic_routing_prefers_authenticated_controller_over_evidence_search() {
     );
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn shell_directory_manifest_controller_authenticates_complete_plan() {
     let packed = include_bytes!("../../../../../packed/maimai_SDEY_1.99.exe");
@@ -178,6 +186,7 @@ fn shell_directory_manifest_controller_authenticates_complete_plan() {
     ));
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn codec_relocation_controller_matches_evidence_search() {
     let packed = include_bytes!("../../../../../packed/sddt160/chiffre.dll");
@@ -264,6 +273,7 @@ fn codec_relocation_controller_matches_evidence_search() {
     assert!(controller.metadata_record_count > 0);
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn eight_aa_controller_matches_evidence_search_image() {
     let packed = include_bytes!("../../../../../packed/mu3_sddt_1.45.exe");
@@ -284,6 +294,7 @@ fn eight_aa_controller_matches_evidence_search_image() {
     );
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn codec_control_metadata_controller_matches_evidence_search_image() {
     let packed = include_bytes!("../../../../../packed/CardMaker/PrintDLL.dll");
@@ -313,6 +324,7 @@ fn codec_control_metadata_controller_matches_evidence_search_image() {
     }
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn codec_control_metadata_controller_roots_unihttp2_terminal_without_evidence_search() {
     use crate::pipeline::outcome::{
@@ -412,6 +424,7 @@ fn codec_control_metadata_controller_roots_unihttp2_terminal_without_evidence_se
     );
 }
 
+#[cfg(feature = "private-fixtures")]
 #[test]
 fn shell_directory_manifest_controller_wins_payload_block_overlap() {
     let packed = include_bytes!("../../../../../packed/chusanApp_2.50.exe");
@@ -1001,7 +1014,7 @@ fn encrypt_cbc_full_blocks_in_place(bytes: &mut [u8], key: &[u8; AES_256_KEY_SIZ
     let cipher = Aes256::new_from_slice(key).expect("fixed AES key");
     let mut previous = [0u8; 16];
     let complete_length = bytes.len() & !0x0f;
-    for block in bytes[..complete_length].chunks_exact_mut(16) {
+    for block in bytes[..complete_length].as_chunks_mut::<16>().0 {
         for (byte, previous_byte) in block.iter_mut().zip(previous) {
             *byte ^= previous_byte;
         }
@@ -1053,7 +1066,9 @@ fn encode_payload_block_table_at(
         [bootstrap.destination_rva, 0, 0, 0],
     );
     for (index, record) in bytes
-        .chunks_exact_mut(PAYLOAD_BLOCK_DESCRIPTOR_SIZE)
+        .as_chunks_mut::<PAYLOAD_BLOCK_DESCRIPTOR_SIZE>()
+        .0
+        .iter_mut()
         .enumerate()
     {
         let record_offset = start_offset
@@ -1075,7 +1090,7 @@ fn encode_payload_block_table_at(
 
 fn root_literal_table(literal: u8) -> Vec<u8> {
     let mut table = vec![0; CUSTOM_DECODER_ROOT_NODES * CUSTOM_DECODER_NODE_SIZE];
-    for node in table.chunks_exact_mut(CUSTOM_DECODER_NODE_SIZE) {
+    for node in table.as_chunks_mut::<CUSTOM_DECODER_NODE_SIZE>().0 {
         node[..2].copy_from_slice(&(0x8000u16 | u16::from(literal)).to_le_bytes());
         node[2] = 4;
     }
@@ -1128,7 +1143,12 @@ fn encrypt_outer_source(
         .key
         .wrapping_sub(u32::try_from(prefix_length).expect("test prefix fits u32"))
         .wrapping_sub(1);
-    for (word_index, block) in ciphertext[..prefix_length].chunks_exact_mut(4).enumerate() {
+    for (word_index, block) in ciphertext[..prefix_length]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let force = forced[word_index * 4..word_index * 4 + 4]
             .iter()
             .copied()
@@ -1196,7 +1216,9 @@ fn build_fixture(options: FixtureOptions) -> Fixture {
         [options.destination_rva, 0, 0, 0],
     );
     for (index, record) in records
-        .chunks_exact_mut(PAYLOAD_BLOCK_DESCRIPTOR_SIZE)
+        .as_chunks_mut::<PAYLOAD_BLOCK_DESCRIPTOR_SIZE>()
+        .0
+        .iter_mut()
         .enumerate()
     {
         inverse_f710(
@@ -1417,7 +1439,7 @@ fn shared_round_trip_and_custom_decoder_consumes_exact_stream() {
 fn custom_decoder_prefix_filter_never_rejects_a_successful_stream() {
     let token_table = |symbol: u16| {
         let mut table = root_literal_table(0);
-        for node in table.chunks_exact_mut(CUSTOM_DECODER_NODE_SIZE) {
+        for node in table.as_chunks_mut::<CUSTOM_DECODER_NODE_SIZE>().0 {
             node[..2].copy_from_slice(&(0x8000 | symbol).to_le_bytes());
         }
         table
@@ -2340,7 +2362,9 @@ fn rejects_equal_length_descriptor_ambiguity_without_mutation() {
     let mut duplicate = outer[first..first + span].to_vec();
     f2a0_transform_from_dl(&mut duplicate, 0x6d);
     for (index, record) in duplicate
-        .chunks_exact_mut(PAYLOAD_BLOCK_DESCRIPTOR_SIZE)
+        .as_chunks_mut::<PAYLOAD_BLOCK_DESCRIPTOR_SIZE>()
+        .0
+        .iter_mut()
         .enumerate()
     {
         f710_record_transform(

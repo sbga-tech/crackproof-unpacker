@@ -1597,13 +1597,15 @@ fn covered_by_destinations(ranges: &[Range<u32>], target: Range<u32>) -> bool {
     false
 }
 
+type RecoveredDirectories = (Vec<(usize, DataDirectory)>, Option<SourceDefect>);
+
 fn recover_directories(
     mapped: &[u8],
     pe: &Pe,
     destination_ranges: &[Range<u32>],
     destination_record_ranges: &[Range<u32>],
     discovery: &LoaderDiscovery,
-) -> Result<(Vec<(usize, DataDirectory)>, Option<SourceDefect>)> {
+) -> Result<RecoveredDirectories> {
     let mut defect = None;
     let mut result = Vec::new();
     for (index, directory) in pe.directories.iter().copied().enumerate() {

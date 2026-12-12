@@ -19,7 +19,7 @@ pub(crate) use aes::{
 pub(crate) use decoder::DecoderCandidate;
 pub(crate) use decoder::custom_decoder_prefix_is_viable;
 #[cfg(test)]
-use decoder::{CustomDecodeError, decode_custom_stream, decode_custom_stream_with_history};
+use decoder::{CustomDecodeError, decode_custom_stream};
 
 use decoder::{discover_decoder_candidates, discover_decoder_candidates_with_cancellation};
 pub(crate) use grammar::{

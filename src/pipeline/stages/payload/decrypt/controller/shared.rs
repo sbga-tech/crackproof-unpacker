@@ -176,13 +176,18 @@ pub(super) fn materialize_konn_bootstrap(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    for (index, ciphertext) in source_range[..encrypted_length].chunks_exact(4).enumerate() {
+    for (index, &ciphertext) in source_range[..encrypted_length]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+    {
         if index & 0x3fff == 0
             && let Some(cancellation) = cancellation
         {
             cancellation.checkpoint()?;
         }
-        let ciphertext = u32::from_le_bytes(ciphertext.try_into().expect("dword bootstrap chunk"));
+        let ciphertext = u32::from_le_bytes(ciphertext);
         let output = ciphertext ^ state;
         let at = destination + index * 4;
         image[at..at + 4].copy_from_slice(&output.to_le_bytes());
@@ -253,19 +258,19 @@ pub(super) fn decrypt_rotating_dword_descriptor(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    for (index, word) in image[range].chunks_exact_mut(4).enumerate() {
+    for (index, word) in image[range].as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if index & 0x3fff == 0
             && let Some(cancellation) = cancellation
         {
             cancellation.checkpoint()?;
         }
-        let ciphertext = u32::from_le_bytes(word.try_into().expect("dword stage chunk"));
+        let ciphertext = u32::from_le_bytes(*word);
         let index = u32::try_from(index).context("dword stage index exceeds u32")?;
         let plaintext = (ciphertext ^ key)
             .rotate_right(rotation)
             .wrapping_sub(index);
         key = key.wrapping_add(index);
-        word.copy_from_slice(&plaintext.to_le_bytes());
+        *word = plaintext.to_le_bytes();
     }
     Ok(())
 }
@@ -457,18 +462,23 @@ pub(super) fn decrypt_stage(
     }
     aes.decrypt_full_blocks_in_place(&mut image[source_range.clone()]);
     let mut rolling_key = key;
-    for (index, word) in image[source_range.clone()].chunks_exact_mut(4).enumerate() {
+    for (index, word) in image[source_range.clone()]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         if index & 0x3fff == 0
             && let Some(cancellation) = cancellation
         {
             cancellation.checkpoint()?;
         }
-        let ciphertext = u32::from_le_bytes(word.try_into().expect("stage dword"));
+        let ciphertext = u32::from_le_bytes(*word);
         let index = u32::try_from(index).context("stage dword index exceeds u32")?;
         let plaintext = (ciphertext ^ rolling_key)
             .rotate_right(19)
             .wrapping_sub(index);
-        word.copy_from_slice(&plaintext.to_le_bytes());
+        *word = plaintext.to_le_bytes();
         rolling_key = rolling_key.wrapping_add(index);
     }
     if let Some(map) = map {

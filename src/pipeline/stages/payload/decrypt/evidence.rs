@@ -165,8 +165,10 @@ pub(super) fn recover(
         let mut metadata = mapped[start..end].to_vec();
         super::records::f710_record_transform(&mut metadata, start as u32);
         let words = metadata[..32]
-            .chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("metadata dword")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| u32::from_le_bytes(bytes))
             .collect::<Vec<_>>();
         debug!(
             metadata_offset,
