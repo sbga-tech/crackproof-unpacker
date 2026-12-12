@@ -10,8 +10,8 @@ use super::{
     OutputEntry, SemanticEvidence, authenticate_sparse_output_entry,
     decode_sparse_text_pages_in_place, discover_output_entry,
     native::amd64::{
-        Amd64RuntimeFunctionIndex, discover_amd64_semantic_entry_with_index,
-        parse_amd64_runtime_functions,
+        Amd64RuntimeFunctionIndex, Amd64SparseProbe, Amd64SparseProbeHint,
+        discover_amd64_semantic_entry_with_index, parse_amd64_runtime_functions,
     },
     sparse::SparsePageKey,
     unique_sparse_page_keys,
@@ -177,8 +177,34 @@ pub(crate) fn select_output_entry(mapped: &mut [u8], pe: &Pe) -> Result<Selected
             unique_sparse_page_keys(pe)?
         }
     };
+    let amd64_sparse_probe = if pe.machine_kind() == Machine::Amd64
+        && pe.kind() == PeKind::Pe32Plus
+        && pe.pointer_width() == PointerWidth::U64
+        && page_keys.len() > 1
+    {
+        Amd64SparseProbe::new(mapped, pe, amd64_runtime_functions.as_ref())?
+    } else {
+        None
+    };
     for page_key in page_keys {
         debug!(page_key = ?page_key, "testing sparse executable-page startup profile");
+        if let Some(probe) = amd64_sparse_probe.as_ref() {
+            match probe.probe_key(mapped, page_key)? {
+                Amd64SparseProbeHint::PossibleMatch => {}
+                Amd64SparseProbeHint::ExceedsVeneerBudget => {
+                    let reason = "AMD64 semantic veneer candidate budget of 4096 exceeded";
+                    debug!(page_key = ?page_key, reason, "sparse startup profile rejected");
+                    failures.push(format!("{page_key:?}: {reason}"));
+                    continue;
+                }
+                Amd64SparseProbeHint::NoCandidates => {
+                    let reason = "found no structurally valid AMD64 semantic entry";
+                    debug!(page_key = ?page_key, reason, "sparse startup profile rejected");
+                    failures.push(format!("{page_key:?}: {reason}"));
+                    continue;
+                }
+            }
+        }
         decode_sparse_text_pages_in_place(mapped, pe, page_key)
             .with_context(|| format!("decoding sparse executable pages with {page_key:?}"))?;
         let result = authenticated_entry(mapped, pe, amd64_runtime_functions.as_ref());

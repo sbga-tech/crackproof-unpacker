@@ -206,14 +206,81 @@ pub(super) fn page_evidence(mapped: &[u8], pe: &Pe) -> Result<PageEvidence> {
     Ok(PageEvidence::Partial(keys))
 }
 
-/// Reverses a legacy CrackProof executable-page encoding. Each 16-byte block
-/// carries one XOR-encoded byte selected by a page-derived state. Applying the
-/// same profile twice restores the original bytes.
-pub(crate) fn decode_sparse_text_pages_in_place(
-    mapped: &mut [u8],
-    pe: &Pe,
-    page_key: SparsePageKey,
-) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(super) struct SparseTextLayout {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) text_size_mask: u32,
+}
+
+impl SparseTextLayout {
+    pub(super) fn fill_page_edits(
+        &self,
+        page_start: usize,
+        max_block: usize,
+        page_key: SparsePageKey,
+        edits: &mut [(u8, u8); SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE],
+    ) {
+        let mut key = sparse_initial_key(page_start, self.text_size_mask, page_key)
+            .expect("validated sparse page RVA fits u32");
+        for (block, slot) in edits.iter_mut().enumerate().take(max_block + 1) {
+            let (byte_offset, mask) = block_edit(&mut key, block as u32);
+            *slot = if block == 0 {
+                (0, 0)
+            } else {
+                (byte_offset as u8, mask)
+            };
+        }
+    }
+
+    pub(super) fn decode_page(&self, page_start: usize, page: &mut [u8], page_key: SparsePageKey) {
+        let mut key = sparse_initial_key(page_start, self.text_size_mask, page_key)
+            .expect("validated sparse page RVA fits u32");
+        for block in 0..SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE {
+            let (byte_offset, mask) = block_edit(&mut key, block as u32);
+            if block != 0 {
+                page[block * SPARSE_BLOCK_SIZE + byte_offset] ^= mask;
+            }
+        }
+    }
+    pub(super) fn decode_slice(
+        &self,
+        mapped: &[u8],
+        rva: usize,
+        out: &mut [u8],
+        page_key: SparsePageKey,
+    ) {
+        let end = rva + out.len();
+        out.copy_from_slice(&mapped[rva..end]);
+        let overlap_start = rva.max(self.start);
+        let overlap_end = end.min(self.end);
+        if overlap_start >= overlap_end {
+            return;
+        }
+        let mut page_start = overlap_start & !(SPARSE_PAGE_SIZE - 1);
+        while page_start < overlap_end {
+            let page_end = page_start + SPARSE_PAGE_SIZE;
+            let local_start = overlap_start.max(page_start);
+            let local_end = overlap_end.min(page_end);
+            let first_block = (local_start - page_start) / SPARSE_BLOCK_SIZE;
+            let last_block = (local_end - 1 - page_start) / SPARSE_BLOCK_SIZE;
+            let mut key = sparse_initial_key(page_start, self.text_size_mask, page_key)
+                .expect("validated sparse page RVA fits u32");
+            for block in 0..=last_block {
+                let (byte_offset, mask) = block_edit(&mut key, block as u32);
+                if block >= first_block && block != 0 {
+                    let byte_rva = page_start + block * SPARSE_BLOCK_SIZE + byte_offset;
+                    if byte_rva >= rva && byte_rva < end {
+                        out[byte_rva - rva] ^= mask;
+                    }
+                }
+            }
+            page_start = page_end;
+        }
+    }
+}
+
+pub(super) fn text_layout(mapped_len: usize, pe: &Pe) -> Result<SparseTextLayout> {
     let mut text_sections = pe.sections.iter().filter(|section| {
         section.name_bytes == *b".text\0\0\0"
             && section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
@@ -241,26 +308,32 @@ pub(crate) fn decode_sparse_text_pages_in_place(
         .checked_add(length)
         .context("sparse executable .text range overflows")?;
     ensure!(
-        end <= mapped.len(),
+        end <= mapped_len,
         "sparse executable .text range exceeds image"
     );
     ensure!(
         u32::try_from(end).is_ok(),
         "sparse executable-page RVA exceeds u32"
     );
-    mapped[start..end]
+    Ok(SparseTextLayout {
+        start,
+        end,
+        text_size_mask,
+    })
+}
+
+pub(crate) fn decode_sparse_text_pages_in_place(
+    mapped: &mut [u8],
+    pe: &Pe,
+    page_key: SparsePageKey,
+) -> Result<()> {
+    let layout = text_layout(mapped.len(), pe)?;
+    mapped[layout.start..layout.end]
         .par_chunks_exact_mut(SPARSE_PAGE_SIZE)
         .enumerate()
         .for_each(|(page_index, page)| {
-            let page_start = start + page_index * SPARSE_PAGE_SIZE;
-            let mut key = sparse_initial_key(page_start, text_size_mask, page_key)
-                .expect("validated sparse page RVA fits u32");
-            for block in 0..SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE {
-                let (byte_offset, mask) = block_edit(&mut key, block as u32);
-                if block != 0 {
-                    page[block * SPARSE_BLOCK_SIZE + byte_offset] ^= mask;
-                }
-            }
+            let page_start = layout.start + page_index * SPARSE_PAGE_SIZE;
+            layout.decode_page(page_start, page, page_key);
         });
     Ok(())
 }

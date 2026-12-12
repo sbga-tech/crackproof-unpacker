@@ -1,9 +1,11 @@
+use super::super::sparse::{SparsePageKey, SparseTextLayout};
 use super::super::*;
 use crate::pe::Pe;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const AMD64_DEFAULT_SECURITY_COOKIE: u64 = 0x0000_2b99_2ddf_a232;
 const MAX_SEMANTIC_VENEERS: usize = 4_096;
@@ -1018,6 +1020,358 @@ fn amd64_legacy_crt_markers(bytes: &[u8]) -> bool {
             .any(|window| window == [0x0b, 0x02, 0x00, 0x00])
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::pipeline::stages::startup) enum Amd64SparseProbeHint {
+    PossibleMatch,
+    ExceedsVeneerBudget,
+    NoCandidates,
+}
+
+pub(in crate::pipeline::stages::startup) struct Amd64SparseProbe {
+    executable_ranges: Vec<Range<u32>>,
+    text: SparseTextLayout,
+    msvc_candidates: Vec<u32>,
+    raw_text_veneer_pages: Vec<(usize, Vec<u16>)>,
+    raw_non_text_veneers: usize,
+}
+
+const AMD64_MSVC_FIXED_BYTES: [(usize, u8); 10] = [
+    (0, 0x48),
+    (1, 0x83),
+    (2, 0xec),
+    (3, 0x28),
+    (4, 0xe8),
+    (9, 0x48),
+    (10, 0x83),
+    (11, 0xc4),
+    (12, 0x28),
+    (13, 0xe9),
+];
+
+fn veneer_window_is_valid(entry_rva: u32, window: &[u8]) -> bool {
+    if window[0] != 0xe8 || window[DIRECT_REL32_LEN] != 0xe9 {
+        return false;
+    }
+    let call_disp = i64::from(i32::from_le_bytes(window[1..5].try_into().unwrap()));
+    let call_target = i64::from(entry_rva) + DIRECT_REL32_LEN as i64 + call_disp;
+    if u32::try_from(call_target).is_err() {
+        return false;
+    }
+    let jump_disp = i64::from(i32::from_le_bytes(window[6..10].try_into().unwrap()));
+    let jump_target = i64::from(entry_rva) + SEMANTIC_VENEER_LEN as i64 + jump_disp;
+    u32::try_from(jump_target).is_ok()
+}
+
+impl Amd64SparseProbe {
+    pub(in crate::pipeline::stages::startup) fn new(
+        mapped: &[u8],
+        pe: &Pe,
+        runtime_functions: Option<&Amd64RuntimeFunctionIndex>,
+    ) -> Result<Option<Self>> {
+        let executable_ranges = executable_section_ranges(mapped, pe)?;
+        ensure_executable_scan_bound(&executable_ranges)?;
+        let Ok(text) = super::super::sparse::text_layout(mapped.len(), pe) else {
+            return Ok(None);
+        };
+        let mut msvc_candidates = Vec::new();
+        if let Some(runtime_functions) = runtime_functions {
+            for function in &runtime_functions.records {
+                let entry_rva = function.begin_rva;
+                let Some(entry_end) = entry_rva.checked_add(AMD64_MSVC_ENTRY_LEN as u32) else {
+                    continue;
+                };
+                if entry_end > function.end_rva {
+                    continue;
+                }
+                let base = entry_rva as usize;
+                let Some(bytes) = mapped.get(base..base + AMD64_MSVC_ENTRY_LEN) else {
+                    continue;
+                };
+                let mut block1 = None;
+                let mut block2 = None;
+                let mut possible = true;
+                for &(offset, expected) in &AMD64_MSVC_FIXED_BYTES {
+                    if bytes[offset] == expected {
+                        continue;
+                    }
+                    let rva = base + offset;
+                    if rva < text.start
+                        || rva >= text.end
+                        || (rva & (SPARSE_PAGE_SIZE - 1)) < SPARSE_BLOCK_SIZE
+                    {
+                        possible = false;
+                        break;
+                    }
+                    let block = rva >> 4;
+                    if block1 == Some(block) || block2 == Some(block) {
+                        possible = false;
+                        break;
+                    }
+                    if block1.is_none() {
+                        block1 = Some(block);
+                    } else {
+                        block2 = Some(block);
+                    }
+                }
+                if possible {
+                    msvc_candidates.push(entry_rva);
+                }
+            }
+        }
+        const RAW_VENEER_SAMPLE_CAP: usize = MAX_SEMANTIC_VENEERS + 2048;
+        const CHUNK_BYTES: u32 = 256 * 1024;
+        let mut scan_chunks = Vec::new();
+        for range in &executable_ranges {
+            let Some(last_rva) = range.end.checked_sub(SEMANTIC_VENEER_LEN as u32) else {
+                continue;
+            };
+            if last_rva < range.start {
+                continue;
+            }
+            let mut cursor = range.start;
+            while cursor <= last_rva {
+                let end = cursor.saturating_add(CHUNK_BYTES - 1).min(last_rva);
+                scan_chunks.push(cursor..=end);
+                let Some(next) = end.checked_add(1) else {
+                    break;
+                };
+                cursor = next;
+            }
+        }
+        let sampled = AtomicUsize::new(0);
+        let per_chunk = scan_chunks
+            .par_iter()
+            .map(|chunk| -> Vec<u32> {
+                if sampled.load(Ordering::Relaxed) >= RAW_VENEER_SAMPLE_CAP {
+                    return Vec::new();
+                }
+                let start = *chunk.start();
+                let end = *chunk.end();
+                let slice_len = (end - start) as usize + SEMANTIC_VENEER_LEN;
+                let bytes = &mapped[start as usize..start as usize + slice_len];
+                let mut local = Vec::new();
+                for (offset, window) in bytes.windows(SEMANTIC_VENEER_LEN).enumerate() {
+                    if !veneer_window_is_valid(start + offset as u32, window) {
+                        continue;
+                    }
+                    if sampled.fetch_add(1, Ordering::Relaxed) >= RAW_VENEER_SAMPLE_CAP {
+                        break;
+                    }
+                    local.push(start + offset as u32);
+                }
+                local
+            })
+            .collect::<Vec<_>>();
+        let total_raw: usize = per_chunk.iter().map(Vec::len).sum();
+        let mut raw_text_veneer_pages: Vec<(usize, Vec<u16>)> = Vec::new();
+        let mut raw_non_text_veneers = 0usize;
+        if total_raw > MAX_SEMANTIC_VENEERS {
+            for chunk_hits in per_chunk {
+                for rva in chunk_hits {
+                    let pos = rva as usize;
+                    if pos >= text.start && pos < text.end {
+                        let page_start = pos & !(SPARSE_PAGE_SIZE - 1);
+                        let off = (pos - page_start) as u16;
+                        if let Some((last_page, offsets)) = raw_text_veneer_pages.last_mut()
+                            && *last_page == page_start
+                        {
+                            offsets.push(off);
+                        } else {
+                            raw_text_veneer_pages.push((page_start, vec![off]));
+                        }
+                    } else {
+                        raw_non_text_veneers += 1;
+                    }
+                }
+            }
+        }
+        Ok(Some(Self {
+            executable_ranges,
+            text,
+            msvc_candidates,
+            raw_text_veneer_pages,
+            raw_non_text_veneers,
+        }))
+    }
+
+    pub(in crate::pipeline::stages::startup) fn probe_key(
+        &self,
+        mapped: &[u8],
+        page_key: SparsePageKey,
+    ) -> Result<Amd64SparseProbeHint> {
+        let mut buf = [0u8; AMD64_MSVC_ENTRY_LEN];
+        let mut cookie_buf = [0u8; AMD64_COOKIE_EVIDENCE_LEN];
+        let default_cookie = AMD64_DEFAULT_SECURITY_COOKIE.to_le_bytes();
+        for &entry_rva in &self.msvc_candidates {
+            self.text
+                .decode_slice(mapped, entry_rva as usize, &mut buf, page_key);
+            if buf[..4] != [0x48, 0x83, 0xec, 0x28]
+                || buf[4] != 0xe8
+                || buf[9..13] != [0x48, 0x83, 0xc4, 0x28]
+                || buf[13] != 0xe9
+            {
+                continue;
+            }
+            let call_disp = i64::from(i32::from_le_bytes(buf[5..9].try_into().unwrap()));
+            let Ok(cookie_rva) = u32::try_from(i64::from(entry_rva) + 9 + call_disp) else {
+                continue;
+            };
+            let jump_disp = i64::from(i32::from_le_bytes(buf[14..18].try_into().unwrap()));
+            let Ok(startup_rva) = u32::try_from(i64::from(entry_rva) + 18 + jump_disp) else {
+                continue;
+            };
+            if !is_executable_range(
+                &self.executable_ranges,
+                cookie_rva,
+                AMD64_COOKIE_EVIDENCE_LEN,
+            )? || !is_executable_range(
+                &self.executable_ranges,
+                startup_rva,
+                AMD64_CRT_EVIDENCE_LEN,
+            )? {
+                continue;
+            }
+            self.text
+                .decode_slice(mapped, cookie_rva as usize, &mut cookie_buf, page_key);
+            if cookie_buf
+                .windows(AMD64_POINTER_CELL_LEN)
+                .any(|window| window == default_cookie)
+            {
+                return Ok(Amd64SparseProbeHint::PossibleMatch);
+            }
+        }
+        if self.raw_non_text_veneers > MAX_SEMANTIC_VENEERS {
+            return Ok(Amd64SparseProbeHint::ExceedsVeneerBudget);
+        }
+        if !self.raw_text_veneer_pages.is_empty() {
+            let surviving = AtomicUsize::new(self.raw_non_text_veneers);
+            self.raw_text_veneer_pages
+                .par_iter()
+                .for_each(|(page_start, offsets)| {
+                    if surviving.load(Ordering::Relaxed) > MAX_SEMANTIC_VENEERS {
+                        return;
+                    }
+                    let max_off = usize::from(*offsets.last().expect("nonempty veneer page"));
+                    let max_block =
+                        (max_off + SEMANTIC_VENEER_LEN - 1).min(SPARSE_PAGE_SIZE - 1) >> 4;
+                    let mut edits = [(0u8, 0u8); SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE];
+                    self.text
+                        .fill_page_edits(*page_start, max_block, page_key, &mut edits);
+                    let mut local = 0usize;
+                    for &off in offsets {
+                        let off = usize::from(off);
+                        let rva = *page_start + off;
+                        let mut win = [0u8; SEMANTIC_VENEER_LEN];
+                        win.copy_from_slice(&mapped[rva..rva + SEMANTIC_VENEER_LEN]);
+                        let b0 = off >> 4;
+                        let (bo0, m0) = edits[b0];
+                        let p0 = (b0 << 4) + usize::from(bo0);
+                        if m0 != 0 && p0 >= off && p0 < off + SEMANTIC_VENEER_LEN {
+                            win[p0 - off] ^= m0;
+                        }
+                        let b1 = (off + SEMANTIC_VENEER_LEN - 1) >> 4;
+                        if b1 != b0 && b1 < SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE {
+                            let (bo1, m1) = edits[b1];
+                            let p1 = (b1 << 4) + usize::from(bo1);
+                            if m1 != 0 && p1 >= off && p1 < off + SEMANTIC_VENEER_LEN {
+                                win[p1 - off] ^= m1;
+                            }
+                        }
+                        if veneer_window_is_valid(rva as u32, &win) {
+                            local += 1;
+                        }
+                    }
+                    if local != 0 {
+                        surviving.fetch_add(local, Ordering::Relaxed);
+                    }
+                });
+            if surviving.load(Ordering::Relaxed) > MAX_SEMANTIC_VENEERS {
+                return Ok(Amd64SparseProbeHint::ExceedsVeneerBudget);
+            }
+        }
+        let total_found = AtomicUsize::new(0);
+        let text_start = self.text.start as u32;
+        let text_end = self.text.end as u32;
+        let mut chunks: Vec<(u32, u32, bool)> = Vec::new();
+        for range in &self.executable_ranges {
+            let Some(last_rva) = range.end.checked_sub(SEMANTIC_VENEER_LEN as u32) else {
+                continue;
+            };
+            if last_rva < range.start {
+                continue;
+            }
+            let in_text = range.start >= text_start && range.end <= text_end;
+            let mut cursor = range.start;
+            if in_text {
+                while cursor <= last_rva {
+                    let page_end = (cursor & !(SPARSE_PAGE_SIZE as u32 - 1))
+                        .saturating_add(SPARSE_PAGE_SIZE as u32 - 1)
+                        .min(last_rva);
+                    chunks.push((cursor, page_end, true));
+                    let Some(next) = page_end.checked_add(1) else {
+                        break;
+                    };
+                    cursor = next;
+                }
+            } else {
+                const CHUNK_BYTES: u32 = 256 * 1024;
+                while cursor <= last_rva {
+                    let end = cursor.saturating_add(CHUNK_BYTES - 1).min(last_rva);
+                    chunks.push((cursor, end, false));
+                    let Some(next) = end.checked_add(1) else {
+                        break;
+                    };
+                    cursor = next;
+                }
+            }
+        }
+        chunks.par_iter().for_each(|&(start, end, in_text)| {
+            if total_found.load(Ordering::Relaxed) > MAX_SEMANTIC_VENEERS {
+                return;
+            }
+            let count = (end - start) as usize + 1;
+            if in_text {
+                let page_start = (start as usize) & !(SPARSE_PAGE_SIZE - 1);
+                let offset_in_page = (start as usize) - page_start;
+                let needed = offset_in_page + count + SEMANTIC_VENEER_LEN - 1;
+                let copy_len = needed.max(SPARSE_PAGE_SIZE);
+                let mut page_buf = [0u8; SPARSE_PAGE_SIZE + SEMANTIC_VENEER_LEN - 1];
+                page_buf[..copy_len].copy_from_slice(&mapped[page_start..page_start + copy_len]);
+                self.text
+                    .decode_page(page_start, &mut page_buf[..SPARSE_PAGE_SIZE], page_key);
+                let slice = &page_buf[offset_in_page..needed];
+                for (offset, window) in slice.windows(SEMANTIC_VENEER_LEN).enumerate() {
+                    if !veneer_window_is_valid(start + offset as u32, window) {
+                        continue;
+                    }
+                    if total_found.fetch_add(1, Ordering::Relaxed) >= MAX_SEMANTIC_VENEERS {
+                        return;
+                    }
+                }
+            } else {
+                let slice_len = count + SEMANTIC_VENEER_LEN - 1;
+                let bytes = &mapped[start as usize..start as usize + slice_len];
+                for (offset, window) in bytes.windows(SEMANTIC_VENEER_LEN).enumerate() {
+                    if !veneer_window_is_valid(start + offset as u32, window) {
+                        continue;
+                    }
+                    if total_found.fetch_add(1, Ordering::Relaxed) >= MAX_SEMANTIC_VENEERS {
+                        return;
+                    }
+                }
+            }
+        });
+        let found = total_found.load(Ordering::Relaxed);
+        if found > MAX_SEMANTIC_VENEERS {
+            Ok(Amd64SparseProbeHint::ExceedsVeneerBudget)
+        } else if found == 0 {
+            Ok(Amd64SparseProbeHint::NoCandidates)
+        } else {
+            Ok(Amd64SparseProbeHint::PossibleMatch)
+        }
+    }
+}
+
 fn amd64_veneer_starts(mapped: &[u8], executable_ranges: &[Range<u32>]) -> Result<Vec<u32>> {
     const CHUNK_BYTES: u32 = 256 * 1024;
     let mut chunks = Vec::new();
@@ -1038,9 +1392,13 @@ fn amd64_veneer_starts(mapped: &[u8], executable_ranges: &[Range<u32>]) -> Resul
             cursor = next;
         }
     }
+    let total_found = AtomicUsize::new(0);
     let per_chunk = chunks
         .par_iter()
         .map(|chunk| -> Result<Vec<u32>> {
+            if total_found.load(Ordering::Relaxed) > MAX_SEMANTIC_VENEERS {
+                bail!("AMD64 semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded");
+            }
             let start = *chunk.start();
             let end = *chunk.end();
             let slice_len = usize::try_from(end - start)
@@ -1064,7 +1422,7 @@ fn amd64_veneer_starts(mapped: &[u8], executable_ranges: &[Range<u32>]) -> Resul
                     continue;
                 }
                 ensure!(
-                    local.len() < MAX_SEMANTIC_VENEERS,
+                    total_found.fetch_add(1, Ordering::Relaxed) < MAX_SEMANTIC_VENEERS,
                     "AMD64 semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
                 );
                 local.push(entry_rva);
