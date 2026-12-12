@@ -2483,6 +2483,7 @@ fn parse_relocation_candidate(
         }
         let entries = usize::try_from((block_size - BASE_RELOCATION_BLOCK_HEADER_SIZE as u32) / 2)?;
         let mut block_relocations = 0usize;
+        let mut block_placeholders = 0usize;
         let mut valid = true;
         for index in 0..entries {
             budget.consume(1)?;
@@ -2497,12 +2498,10 @@ fn parse_relocation_candidate(
             };
             let word = u16::from_le_bytes(entry.try_into().expect("two bytes"));
             let kind = word >> 12;
-            if kind == IMAGE_REL_BASED_ABSOLUTE {
-                continue;
-            }
             let width = match (pe.pointer_width(), kind) {
-                (PointerWidth::U32, IMAGE_REL_BASED_HIGHLOW) => 4,
-                (PointerWidth::U64, IMAGE_REL_BASED_DIR64) => 8,
+                (_, IMAGE_REL_BASED_ABSOLUTE) if word == 0 => continue,
+                (PointerWidth::U32, IMAGE_REL_BASED_ABSOLUTE | IMAGE_REL_BASED_HIGHLOW) => 4,
+                (PointerWidth::U64, IMAGE_REL_BASED_ABSOLUTE | IMAGE_REL_BASED_DIR64) => 8,
                 _ => {
                     valid = false;
                     break;
@@ -2513,6 +2512,9 @@ fn parse_relocation_candidate(
                 break;
             };
             let Some(value) = rva_slice(mapped, pe, target, width) else {
+                if kind == IMAGE_REL_BASED_ABSOLUTE {
+                    continue;
+                }
                 valid = false;
                 break;
             };
@@ -2523,14 +2525,23 @@ fn parse_relocation_candidate(
                 PointerWidth::U64 => u64::from_le_bytes(value.try_into().expect("eight bytes")),
             };
             if value < pe.image_base || value >= image_end {
+                if kind == IMAGE_REL_BASED_ABSOLUTE {
+                    continue;
+                }
                 valid = false;
                 break;
             }
-            block_relocations = block_relocations
-                .checked_add(1)
-                .context("relocation count overflows")?;
+            if kind == IMAGE_REL_BASED_ABSOLUTE {
+                block_placeholders = block_placeholders
+                    .checked_add(1)
+                    .context("relocation count overflows")?;
+            } else {
+                block_relocations = block_relocations
+                    .checked_add(1)
+                    .context("relocation count overflows")?;
+            }
         }
-        if !valid || block_relocations == 0 {
+        if !valid || (block_relocations == 0 && block_placeholders == 0) {
             break;
         }
         relocations = relocations

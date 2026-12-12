@@ -15,8 +15,8 @@ use super::super::source::BoundPayloadSource;
 use super::super::{DecryptedImage, PayloadBlockTable};
 use super::codec_relocation::{
     ExactPostStage5Input, ExactPostStage5Replay, HeaderMetadata, PostStage5Finalizer,
-    finalize_post_stage5, finalize_post_stage5_as_authenticated_image, prefill_managed_section,
-    replay_exact_post_stage5_after_transient_metadata,
+    finalize_post_stage5, finalize_post_stage5_as_authenticated_image, managed_com_descriptor,
+    prefill_managed_section, replay_exact_post_stage5_after_transient_metadata,
 };
 use super::shared::{
     self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
@@ -1454,18 +1454,22 @@ pub(super) fn finalize(
     authenticated: AuthenticatedPayloadPlan,
 ) -> Result<DecryptedImage> {
     let mut image = match finalizer.profile {
-        Profile::DirectPayloadList => finalize_post_stage5(
-            source,
-            block_table,
-            &finalizer.terminal,
-            &finalizer.metadata,
-            authenticated,
-        )?,
-        Profile::NestedFinalDescriptor => finalize_post_stage5_as_authenticated_image(
-            block_table,
-            &finalizer.terminal,
-            authenticated,
-        )?,
+        Profile::DirectPayloadList if managed_com_descriptor(source).is_some() => {
+            finalize_post_stage5(
+                source,
+                block_table,
+                &finalizer.terminal,
+                &finalizer.metadata,
+                authenticated,
+            )?
+        }
+        Profile::DirectPayloadList | Profile::NestedFinalDescriptor => {
+            finalize_post_stage5_as_authenticated_image(
+                block_table,
+                &finalizer.terminal,
+                authenticated,
+            )?
+        }
     };
     let file_program = &finalizer.terminal.file_program;
     image.decryption_details.selected_controller = Some(
