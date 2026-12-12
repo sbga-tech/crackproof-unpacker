@@ -16,10 +16,10 @@ pub(crate) use aes::{
     AesContextMatch, scan_aes_contexts_in_range, scan_aes_contexts_in_range_with_cancellation,
 };
 
+pub(crate) use decoder::DecoderCandidate;
 pub(crate) use decoder::custom_decoder_prefix_is_viable;
 #[cfg(test)]
-use decoder::{CustomDecodeError, decode_custom_stream};
-pub(crate) use decoder::{DecoderCandidate, decode_custom_stream_with_history};
+use decoder::{CustomDecodeError, decode_custom_stream, decode_custom_stream_with_history};
 
 use decoder::{discover_decoder_candidates, discover_decoder_candidates_with_cancellation};
 pub(crate) use grammar::{
