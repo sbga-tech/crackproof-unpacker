@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::pe::Pe;
 use crate::pipeline::cancellation::CancellationToken;
 use crate::pipeline::stages::payload::nested::{
-    LfsrAlMapCandidate, crackproof_checksum, lfsr_al_map_at_start,
+    LfsrAlMapCandidate, MAX_AL_PROGRAM_BYTES, crackproof_checksum, lfsr_al_map_at_start,
 };
 use crate::util::bytes::{
     checked_u32_range as checked_range, read_u16, read_u32, write_u16, write_u32,
@@ -21,6 +21,8 @@ use super::super::source::BoundPayloadSource;
 pub(super) const KONN_MAGIC: u32 = u32::from_le_bytes(*b"KONN");
 pub(super) const STAGE_DESCRIPTOR_SIZE: usize = 16;
 pub(super) const MAX_STAGE_LIST_ENTRIES: usize = 1 << 20;
+pub(super) const MAX_REPLAY_WORK: usize = 512 << 20;
+pub(super) const AL_PROGRAM_WINDOW_LENGTH: u32 = MAX_AL_PROGRAM_BYTES as u32;
 const HEADER_COPY_SIZE: usize = 0x1000;
 
 pub(super) type KonnInfo = [u32; 8];
@@ -173,6 +175,15 @@ pub(super) fn checksum_descriptor(image: &[u8], offset: usize, table: &[u32; 256
     let length = read_u32(image, offset + 4)?;
     let range = checked_range(image.len(), start, length, "checksum input")?;
     Ok(crackproof_checksum(&image[range], table))
+}
+
+pub(super) fn is_header_span_list(image: &[u8], list: usize) -> Result<bool> {
+    let header = read_u32(image, 0x3c)?;
+    Ok((
+        read_u32(image, list)?,
+        read_u32(image, list + 8)?,
+        read_u32(image, list + 16)?,
+    ) == (header, header + 0x5c, header + 0xa0))
 }
 
 pub(super) fn decrypt_rotating_dword_descriptor(
