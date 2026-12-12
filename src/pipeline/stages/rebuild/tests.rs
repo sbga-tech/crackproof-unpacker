@@ -48,8 +48,8 @@ fn put_u64(image: &mut [u8], rva: usize, value: u64) {
 #[test]
 fn mapped_verification_exempts_only_debug_file_pointers() {
     let pe = test_pe();
-    let original = vec![0; pe.size_of_image as usize];
-    let mut actual = original.clone();
+    let mut original = vec![0; pe.size_of_image as usize];
+    let mut output = vec![0; pe.file_len];
     let debug = [(
         DEBUG_DIRECTORY,
         DataDirectory {
@@ -57,17 +57,22 @@ fn mapped_verification_exempts_only_debug_file_pointers() {
             size: 56,
         },
     )];
-    actual[0x1118..0x111c].fill(1);
-    actual[0x1134..0x1138].fill(2);
-    verify_trimmed_section_mapping(&original, &actual, &pe, &debug).unwrap();
+    let to_raw = |rva: usize| rva - 0x1000 + 0x200;
+    output[to_raw(0x1118)..to_raw(0x111c)].fill(1);
+    output[to_raw(0x1134)..to_raw(0x1138)].fill(2);
+    verify_and_sync_mapped_from_output(&mut original, &output, &pe, &pe, &debug).unwrap();
+    assert_eq!(&original[0x1118..0x111c], &[1; 4]);
+    assert_eq!(&original[0x1134..0x1138], &[2; 4]);
     for rva in [0x1117, 0x111c, 0x1133, 0x1138] {
-        actual[rva] = 3;
-        let error = verify_trimmed_section_mapping(&original, &actual, &pe, &debug).unwrap_err();
+        let mut mapped = vec![0; pe.size_of_image as usize];
+        output[to_raw(rva)] = 3;
+        let error =
+            verify_and_sync_mapped_from_output(&mut mapped, &output, &pe, &pe, &debug).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!("trimmed mapped image differs at RVA {rva:#x}")
         );
-        actual[rva] = 0;
+        output[to_raw(rva)] = 0;
     }
 }
 
@@ -1299,7 +1304,8 @@ fn rsaz_record_geometry_and_import_are_not_sufficient_evidence() {
             (handler - constant).wrapping_sub(operand + 4),
         );
         let failure =
-            validate_runtime_function(&mapped, &pe, record, &mut BTreeSet::new(), 0).unwrap_err();
+            validate_runtime_function(&mapped, &pe, record, &mut [0u32; MAX_UNWIND_CHAIN_DEPTH], 0)
+                .unwrap_err();
         let rejected = failure
             .downcast_ref::<openssl::NonExecutableHandler>()
             .unwrap();

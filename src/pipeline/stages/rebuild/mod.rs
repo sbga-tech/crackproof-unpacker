@@ -23,8 +23,8 @@ const TLS_DIRECTORY: usize = 9;
 const IMAGE_IMPORT_DESCRIPTOR_SIZE: usize = 20;
 const IMAGE_EXPORT_DIRECTORY_SIZE: usize = 40;
 const IAT_DIRECTORY: usize = 12;
-mod openssl;
 mod clr;
+mod openssl;
 mod pogo;
 const DELAY_IMPORT_DIRECTORY: usize = 13;
 #[cfg(test)]
@@ -242,16 +242,24 @@ pub(crate) fn rebuild(input: ReconstructionInput<'_>) -> Result<(Vec<u8>, Option
     pe::write_u32(&mut output, parsed.checksum_offset, checksum)?;
 
     let final_pe = Pe::parse(&output).context("reparsing checksummed PE")?;
-    let final_mapped = final_pe
-        .map_image(&output)
-        .context("mapping reconstructed PE")?;
-    verify_trimmed_section_mapping(&mapped, &final_mapped, &decrypted_pe, &retained_directories)?;
+    let entry_byte = mapped
+        .get(usize::try_from(output_entry.entry_rva())?)
+        .copied();
+    verify_and_sync_mapped_from_output(
+        &mut mapped,
+        &output,
+        &final_pe,
+        &decrypted_pe,
+        &retained_directories,
+    )?;
     ensure!(
-        final_mapped.get(usize::try_from(output_entry.entry_rva())?)
-            == mapped.get(usize::try_from(output_entry.entry_rva())?),
+        mapped
+            .get(usize::try_from(output_entry.entry_rva())?)
+            .copied()
+            == entry_byte,
         "serialized entry byte differs from recovered mapped image"
     );
-    let final_import = select_import_candidate(scan_import_candidates(&final_mapped, &final_pe)?)?
+    let final_import = select_import_candidate(scan_import_candidates(&mapped, &final_pe)?)?
         .context("reconstructed image has no standard import graph")?;
     ensure!(
         final_import.graph == canonical_import_graph(&discovery)?,
@@ -270,7 +278,7 @@ pub(crate) fn rebuild(input: ReconstructionInput<'_>) -> Result<(Vec<u8>, Option
         "serialized base-relocation directory differs from canonical output"
     );
     if !relocation_directory.is_empty() {
-        validate_base_relocation_directory(&final_mapped, &final_pe, relocation_directory)?;
+        validate_base_relocation_directory(&mapped, &final_pe, relocation_directory)?;
     }
     let aggregates = section_aggregate_sizes(final_pe.sections.iter().map(|section| {
         Ok((
@@ -301,13 +309,15 @@ pub(crate) fn rebuild(input: ReconstructionInput<'_>) -> Result<(Vec<u8>, Option
             "serialized IAT directory excludes a FirstThunk span"
         );
     }
-    match (export, scan_export(&final_mapped, &final_pe)?) {
+    match (export, scan_export(&mapped, &final_pe)?) {
         (None, None) => {}
         (Some(expected), Some(actual)) => {
             ensure!(expected == actual, "export graph changed while serializing")
         }
         _ => bail!("export graph changed while serializing"),
     }
+    let header_end = usize::try_from(decrypted_pe.size_of_headers)?;
+    let source_end = usize::try_from(decrypted_pe.size_of_image)?;
     for (index, directory) in &retained_directories {
         ensure!(
             final_pe.directory(*index)? == *directory,
@@ -319,12 +329,12 @@ pub(crate) fn rebuild(input: ReconstructionInput<'_>) -> Result<(Vec<u8>, Option
             .context("retained directory range overflows")?;
         if *index != 6 {
             ensure!(
-                final_mapped.get(start..end) == mapped.get(start..end),
+                start >= header_end && end <= source_end,
                 "retained directory bytes changed while serializing"
             );
         }
     }
-    verify_inherited_defect(defect, &final_mapped, &final_pe, &discovery)?;
+    verify_inherited_defect(defect, &mapped, &final_pe, &discovery)?;
     Ok((output, defect))
 }
 
@@ -334,7 +344,7 @@ fn rebuild_pogo(
     discovery: &LoaderDiscovery,
 ) -> Result<(Vec<u8>, Option<SourceDefect>)> {
     let pogo::PogoRecovery {
-        mapped,
+        mut mapped,
         pe,
         directories,
         defect,
@@ -359,10 +369,7 @@ fn rebuild_pogo(
     pe::write_u32(&mut output, parsed.checksum_offset, checksum)?;
 
     let final_pe = Pe::parse(&output).context("reparsing checksummed POGO PE")?;
-    let final_mapped = final_pe
-        .map_image(&output)
-        .context("mapping POGO-reconstructed PE")?;
-    verify_trimmed_section_mapping(&mapped, &final_mapped, &pe, &directories)?;
+    verify_and_sync_mapped_from_output(&mut mapped, &output, &final_pe, &pe, &directories)?;
     ensure!(
         final_pe.section_count == pe.section_count
             && final_pe.file_alignment == pe.file_alignment
@@ -382,7 +389,7 @@ fn rebuild_pogo(
             ),
         "serialized POGO section layout differs from authenticated contributions"
     );
-    let final_import = select_import_candidate(scan_import_candidates(&final_mapped, &final_pe)?)?
+    let final_import = select_import_candidate(scan_import_candidates(&mapped, &final_pe)?)?
         .context("POGO-reconstructed image has no standard import graph")?;
     ensure!(
         final_import.graph == canonical_import_graph(discovery)?,
@@ -418,28 +425,85 @@ fn rebuild_pogo(
             && u32_at(&output, final_pe.size_of_uninitialized_data_offset())? == aggregates.2,
         "POGO-reconstructed aggregate section sizes are inconsistent"
     );
-    verify_inherited_defect(defect, &final_mapped, &final_pe, discovery)?;
+    verify_inherited_defect(defect, &mapped, &final_pe, discovery)?;
     Ok((output, defect))
 }
 
-fn verify_trimmed_section_mapping(
-    expected: &[u8],
-    actual: &[u8],
-    pe: &Pe,
+fn for_each_unskipped(
+    range: Range<usize>,
+    skips: &[Range<usize>],
+    mut f: impl FnMut(Range<usize>) -> Result<()>,
+) -> Result<()> {
+    let mut pos = range.start;
+    for skip in skips {
+        if skip.end <= pos {
+            continue;
+        }
+        if skip.start >= range.end {
+            break;
+        }
+        if pos < skip.start {
+            f(pos..skip.start)?;
+        }
+        pos = pos.max(skip.end.min(range.end));
+    }
+    if pos < range.end {
+        f(pos..range.end)?;
+    }
+    Ok(())
+}
+
+fn verify_and_sync_mapped_from_output(
+    mapped: &mut Vec<u8>,
+    output: &[u8],
+    final_pe: &Pe,
+    source_pe: &Pe,
     retained_directories: &[(usize, DataDirectory)],
 ) -> Result<()> {
+    final_pe
+        .validate_layout(output.len())
+        .context("mapping reconstructed PE")?;
+    let source_end = usize::try_from(source_pe.size_of_image)?;
+    let final_end = usize::try_from(final_pe.size_of_image)?;
     ensure!(
-        expected.len() >= usize::try_from(pe.size_of_image)?
-            && actual.len() >= usize::try_from(pe.size_of_image)?,
+        mapped.len() >= source_end && final_end >= source_end,
         "mapped image is shorter than SizeOfImage"
     );
-    let end = pe.size_of_image as usize;
-    let mut cursor = pe.size_of_headers as usize;
-    let compare = |range: Range<usize>| -> Result<()> {
-        let before = &expected[range.clone()];
-        let after = &actual[range.clone()];
-        if before != after {
-            let offset = before.iter().zip(after).position(|(x, y)| x != y).unwrap();
+    let mut debug_skips = Vec::new();
+    if let Some((_, directory)) = retained_directories
+        .iter()
+        .find(|(i, _)| *i == DEBUG_DIRECTORY)
+    {
+        for index in 0..(directory.size / 28) as usize {
+            let pointer = directory.virtual_address as usize + index * 28 + 24;
+            if pointer >= source_end {
+                break;
+            }
+            debug_skips.push(pointer..(pointer + 4).min(source_end));
+        }
+    }
+    const PARALLEL_COMPARE_BYTES: usize = 1024 * 1024;
+    let check_zeros = |bytes: &[u8], range: Range<usize>| -> Result<()> {
+        let slice = &bytes[range.clone()];
+        if slice.len() >= PARALLEL_COMPARE_BYTES {
+            let first_bad = slice
+                .par_chunks(PARALLEL_COMPARE_BYTES)
+                .enumerate()
+                .filter_map(|(chunk_idx, chunk)| {
+                    chunk
+                        .iter()
+                        .position(|&byte| byte != 0)
+                        .map(|offset| chunk_idx * PARALLEL_COMPARE_BYTES + offset)
+                })
+                .min();
+            if let Some(offset) = first_bad {
+                bail!(
+                    "trimmed mapped image differs at RVA {:#x}",
+                    range.start + offset
+                );
+            }
+        } else if !slice.iter().all(|&byte| byte == 0) {
+            let offset = slice.iter().position(|&byte| byte != 0).unwrap();
             bail!(
                 "trimmed mapped image differs at RVA {:#x}",
                 range.start + offset
@@ -447,22 +511,110 @@ fn verify_trimmed_section_mapping(
         }
         Ok(())
     };
-    if let Some((_, directory)) = retained_directories
-        .iter()
-        .find(|(i, _)| *i == DEBUG_DIRECTORY)
-    {
-        for index in 0..(directory.size / 28) as usize {
-            let pointer = directory.virtual_address as usize + index * 28 + 24;
-            if pointer >= end {
-                break;
+    let check_equal = |bytes: &[u8], range: Range<usize>, raw: &[u8]| -> Result<()> {
+        let slice = &bytes[range.clone()];
+        if slice.len() >= PARALLEL_COMPARE_BYTES {
+            let first_bad = slice
+                .par_chunks(PARALLEL_COMPARE_BYTES)
+                .zip(raw.par_chunks(PARALLEL_COMPARE_BYTES))
+                .enumerate()
+                .filter_map(|(chunk_idx, (left, right))| {
+                    if left == right {
+                        None
+                    } else {
+                        left.iter()
+                            .zip(right)
+                            .position(|(x, y)| x != y)
+                            .map(|offset| chunk_idx * PARALLEL_COMPARE_BYTES + offset)
+                    }
+                })
+                .min();
+            if let Some(offset) = first_bad {
+                bail!(
+                    "trimmed mapped image differs at RVA {:#x}",
+                    range.start + offset
+                );
             }
-            if cursor < pointer {
-                compare(cursor..pointer)?;
-            }
-            cursor = cursor.max((pointer + 4).min(end));
+        } else if slice != raw {
+            let offset = slice.iter().zip(raw).position(|(x, y)| x != y).unwrap();
+            bail!(
+                "trimmed mapped image differs at RVA {:#x}",
+                range.start + offset
+            );
+        }
+        Ok(())
+    };
+    let mut cursor = usize::try_from(source_pe.size_of_headers)?;
+    for section in &final_pe.sections {
+        if section.raw_size == 0 {
+            continue;
+        }
+        let va = usize::try_from(section.virtual_address)?;
+        if va >= source_end {
+            break;
+        }
+        if cursor < va {
+            for_each_unskipped(cursor..va.min(source_end), &debug_skips, |r| {
+                check_zeros(mapped, r)
+            })?;
+            cursor = va;
+        }
+        let raw_range = section.raw_range()?;
+        let raw_end = (va + raw_range.len()).min(source_end);
+        if raw_end > cursor {
+            for_each_unskipped(cursor..raw_end, &debug_skips, |r| {
+                let off = r.start - va;
+                check_equal(
+                    mapped,
+                    r.clone(),
+                    &output[raw_range.start + off..raw_range.start + off + r.len()],
+                )
+            })?;
+            cursor = raw_end;
         }
     }
-    compare(cursor..end)
+    if cursor < source_end {
+        for_each_unskipped(cursor..source_end, &debug_skips, |r| check_zeros(mapped, r))?;
+    }
+
+    let header_len = usize::try_from(final_pe.size_of_headers)?;
+    mapped.resize(final_end, 0);
+    mapped[..header_len].copy_from_slice(&output[..header_len]);
+    for skip in &debug_skips {
+        mapped[skip.clone()].fill(0);
+        for section in &final_pe.sections {
+            if section.raw_size == 0 {
+                continue;
+            }
+            let va = usize::try_from(section.virtual_address)?;
+            let raw_range = section.raw_range()?;
+            let sec_end = va + raw_range.len();
+            let overlap_start = skip.start.max(va);
+            let overlap_end = skip.end.min(sec_end);
+            if overlap_start < overlap_end {
+                let off = overlap_start - va;
+                mapped[overlap_start..overlap_end].copy_from_slice(
+                    &output[raw_range.start + off
+                        ..raw_range.start + off + (overlap_end - overlap_start)],
+                );
+            }
+        }
+    }
+    for section in &final_pe.sections {
+        if section.raw_size == 0 {
+            continue;
+        }
+        let va = usize::try_from(section.virtual_address)?;
+        let raw_range = section.raw_range()?;
+        let sec_end = va + raw_range.len();
+        if sec_end > source_end {
+            let copy_start = va.max(source_end);
+            let off = copy_start - va;
+            mapped[copy_start..sec_end]
+                .copy_from_slice(&output[raw_range.start + off..raw_range.end]);
+        }
+    }
+    Ok(())
 }
 
 fn validate_entry_evidence(mapped: &[u8], pe: &Pe, entry: OutputEntry) -> Result<()> {
@@ -937,9 +1089,21 @@ fn serialize_recovered_sections(
         section_table_end <= usize::try_from(pe.size_of_headers)?,
         "recovered section table exceeds SizeOfHeaders"
     );
-    let mut output = vec![0; usize::try_from(pe.size_of_headers)?];
-    let header_len = output.len();
-    output.copy_from_slice(
+    let raw_layout = compact_raw_layout(mapped, pe, directories)?;
+    let header_len = usize::try_from(pe.size_of_headers)?;
+    let output_len = raw_layout
+        .last()
+        .map_or(Ok(header_len), |last| {
+            usize::try_from(
+                last.raw_pointer
+                    .checked_add(last.raw_size)
+                    .context("raw section cursor overflows")?,
+            )
+            .map_err(anyhow::Error::from)
+        })?
+        .max(header_len);
+    let mut output = vec![0; output_len];
+    output[..header_len].copy_from_slice(
         mapped
             .get(..header_len)
             .context("mapped image lacks recovered headers")?,
@@ -953,7 +1117,7 @@ fn serialize_recovered_sections(
     pe::write_u32(&mut output, pe.win32_version_value_offset(), 0)?;
     pe::write_u32(&mut output, pe.loader_flags_offset(), 0)?;
     output
-        .get_mut(section_table_end..)
+        .get_mut(section_table_end..header_len)
         .context("recovered section table exceeds header buffer")?
         .fill(0);
     output[pe.opt - 18..pe.opt - 16]
@@ -978,7 +1142,6 @@ fn serialize_recovered_sections(
         write_directory(&mut output, pe, index, directory)?;
     }
 
-    let raw_layout = compact_raw_layout(mapped, pe, directories)?;
     for (section, layout) in pe.sections.iter().zip(&raw_layout) {
         let payload = mapped
             .get(
@@ -1063,11 +1226,34 @@ fn serialize_sections(
         section_table_end + SECTION_HEADER_SIZE <= usize::try_from(pe.size_of_headers)?,
         "PE headers have no room for normalized metadata section"
     );
-    let mut output = vec![0; usize::try_from(pe.size_of_headers)?];
+    let raw_layout = compact_raw_layout(mapped, pe, retained_directories)?;
+    let raw_cursor = raw_layout
+        .last()
+        .context("PE has no sections")?
+        .raw_pointer
+        .checked_add(raw_layout.last().expect("nonempty raw layout").raw_size)
+        .context("raw section cursor overflows")?;
+    ensure!(
+        u32::try_from(generated.len())? <= generated_virtual_size,
+        "generated metadata exceeds virtual section"
+    );
+    let generated_raw_size = if generated.is_empty() {
+        0
+    } else {
+        pe::align_up(u32::try_from(generated.len())?, pe.file_alignment)?
+    };
+    let header_len = usize::try_from(pe.size_of_headers)?;
+    let output_len = usize::try_from(
+        raw_cursor
+            .checked_add(generated_raw_size)
+            .context("generated section cursor overflows")?,
+    )?
+    .max(header_len);
+    let mut output = vec![0; output_len];
     let header_bytes = mapped
-        .get(..output.len())
+        .get(..header_len)
         .context("mapped image lacks headers")?;
-    output.copy_from_slice(header_bytes);
+    output[..header_len].copy_from_slice(header_bytes);
     pe::write_u32(&mut output, pe.coff_symbol_table_offset(), 0)?;
     pe::write_u32(&mut output, pe.coff_symbol_table_offset() + 4, 0)?;
     pe::write_u32(&mut output, pe.win32_version_value_offset(), 0)?;
@@ -1076,7 +1262,7 @@ fn serialize_sections(
         .checked_add(SECTION_HEADER_SIZE)
         .context("normalized section table end overflows")?;
     output
-        .get_mut(header_padding..)
+        .get_mut(header_padding..header_len)
         .context("normalized section table exceeds SizeOfHeaders")?
         .fill(0);
     output[pe.opt - 18..pe.opt - 16]
@@ -1126,7 +1312,6 @@ fn serialize_sections(
             relocation_directory,
         )?;
     }
-    let raw_layout = compact_raw_layout(mapped, pe, retained_directories)?;
     for (section, layout) in pe.sections.iter().zip(&raw_layout) {
         let payload = mapped
             .get(
@@ -1155,28 +1340,13 @@ fn serialize_sections(
             &payload[..payload.len().min(usize::try_from(layout.raw_size)?)],
         )?;
     }
-    let raw_cursor = raw_layout
-        .last()
-        .context("PE has no sections")?
-        .raw_pointer
-        .checked_add(raw_layout.last().expect("nonempty raw layout").raw_size)
-        .context("raw section cursor overflows")?;
-    ensure!(
-        u32::try_from(generated.len())? <= generated_virtual_size,
-        "generated metadata exceeds virtual section"
-    );
-    let raw_size = if generated.is_empty() {
-        0
-    } else {
-        pe::align_up(u32::try_from(generated.len())?, pe.file_alignment)?
-    };
     let generated_layout = RawSectionLayout {
         virtual_range: generated_rva
             ..generated_rva
                 .checked_add(generated_virtual_size)
                 .context("generated metadata virtual range overflows")?,
         raw_pointer: raw_cursor,
-        raw_size,
+        raw_size: generated_raw_size,
     };
     write_section_header(
         &mut output,
@@ -1601,6 +1771,7 @@ fn assess_exception_directory(
     directory: DataDirectory,
     discovery: Option<&LoaderDiscovery>,
 ) -> Result<Option<SourceDefect>> {
+    const CHUNK_RECORDS: usize = 1024;
     let mut rsaz = openssl::RsazRows::default();
     ensure!(
         pe.pointer_width() == PointerWidth::U64,
@@ -1614,24 +1785,85 @@ fn assess_exception_directory(
         directory.size.is_multiple_of(12),
         "exception directory has partial runtime-function entry"
     );
-    let mut previous_begin = None;
-    for offset in (0..directory.size).step_by(12) {
-        let record = directory
-            .virtual_address
-            .checked_add(offset)
-            .context("runtime-function RVA overflow")?;
-        let begin = match validate_runtime_function(mapped, pe, record, &mut BTreeSet::new(), 0) {
-            Ok((begin, _, _)) => begin,
-            Err(error) => discovery
-                .zip(error.downcast_ref::<openssl::NonExecutableHandler>())
-                .and_then(|(imports, handler)| rsaz.accept(mapped, pe, imports, record, handler))
-                .ok_or(error)?,
-        };
+    let count = usize::try_from(directory.size / 12)?;
+    if count == 0 {
+        return rsaz.finish();
+    }
+    struct ExceptionChunk {
+        first_begin: u32,
+        last_begin: u32,
+        rsaz_hits: Vec<(u32, openssl::NonExecutableHandler)>,
+    }
+    let process_chunk = |chunk_start: usize, chunk_end: usize| -> Result<ExceptionChunk> {
+        let mut unwind_path = [0u32; MAX_UNWIND_CHAIN_DEPTH];
+        let mut first_begin = 0u32;
+        let mut previous_begin = None;
+        let mut rsaz_hits = Vec::new();
+        for index in chunk_start..chunk_end {
+            let offset = u32::try_from(
+                index
+                    .checked_mul(12)
+                    .context("runtime-function offset overflow")?,
+            )?;
+            let record = directory
+                .virtual_address
+                .checked_add(offset)
+                .context("runtime-function RVA overflow")?;
+            let begin = match validate_runtime_function(mapped, pe, record, &mut unwind_path, 0) {
+                Ok((begin, _, _)) => begin,
+                Err(error) => {
+                    if discovery.is_some() {
+                        let handler = error.downcast::<openssl::NonExecutableHandler>()?;
+                        let row = rva_slice(mapped, pe, record, 4)
+                            .context("runtime-function record is not section-backed")?;
+                        let begin = u32::from_le_bytes(row.try_into().expect("four bytes"));
+                        rsaz_hits.push((record, handler));
+                        begin
+                    } else {
+                        return Err(error);
+                    }
+                }
+            };
+            ensure!(
+                previous_begin.is_none_or(|previous| begin > previous),
+                "runtime-function entries are not strictly sorted"
+            );
+            if previous_begin.is_none() {
+                first_begin = begin;
+            }
+            previous_begin = Some(begin);
+        }
+        Ok(ExceptionChunk {
+            first_begin,
+            last_begin: previous_begin.expect("nonempty chunk"),
+            rsaz_hits,
+        })
+    };
+    let chunks = if count >= CHUNK_RECORDS {
+        let chunk_count = count.div_ceil(CHUNK_RECORDS);
+        (0..chunk_count)
+            .into_par_iter()
+            .map(|chunk_index| {
+                let start = chunk_index * CHUNK_RECORDS;
+                let end = (start + CHUNK_RECORDS).min(count);
+                process_chunk(start, end)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![process_chunk(0, count)?]
+    };
+    let mut previous_last = None;
+    for chunk in chunks {
         ensure!(
-            previous_begin.is_none_or(|previous| begin > previous),
+            previous_last.is_none_or(|previous| chunk.first_begin > previous),
             "runtime-function entries are not strictly sorted"
         );
-        previous_begin = Some(begin);
+        previous_last = Some(chunk.last_begin);
+        for (record, handler) in chunk.rsaz_hits {
+            let imports = discovery.expect("RSAZ handler requires discovery");
+            rsaz.accept(mapped, pe, imports, record, &handler)
+                .ok_or_else(|| anyhow::Error::new(handler))?;
+        }
     }
     rsaz.finish()
 }
@@ -1640,7 +1872,7 @@ fn validate_runtime_function(
     mapped: &[u8],
     pe: &Pe,
     record_rva: u32,
-    unwind_path: &mut BTreeSet<u32>,
+    unwind_path: &mut [u32; MAX_UNWIND_CHAIN_DEPTH],
     depth: usize,
 ) -> Result<(u32, u32, UnwindContract)> {
     ensure!(
@@ -1666,12 +1898,11 @@ fn validate_runtime_function(
         "runtime-function code range is not executable"
     );
     ensure!(
-        unwind_path.insert(unwind),
+        !unwind_path[..depth].contains(&unwind),
         "runtime-function chain contains an UNWIND_INFO cycle"
     );
-    let result = validate_unwind_info(mapped, pe, unwind, end - begin, unwind_path, depth);
-    unwind_path.remove(&unwind);
-    let contract = result?;
+    unwind_path[depth] = unwind;
+    let contract = validate_unwind_info(mapped, pe, unwind, end - begin, unwind_path, depth)?;
     Ok((begin, end, contract))
 }
 
@@ -1726,7 +1957,7 @@ fn validate_unwind_info(
     pe: &Pe,
     unwind_rva: u32,
     function_size: u32,
-    unwind_path: &mut BTreeSet<u32>,
+    unwind_path: &mut [u32; MAX_UNWIND_CHAIN_DEPTH],
     depth: usize,
 ) -> Result<UnwindContract> {
     const UNW_FLAG_EHANDLER: u8 = 1;
@@ -2008,7 +2239,7 @@ fn base_relocation_slots(
         .checked_add(directory.size)
         .context("relocation directory overflow")?;
     let mut cursor = directory.virtual_address;
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(usize::try_from(directory.size / 2)?);
     while cursor < end {
         let header = rva_slice(mapped, pe, cursor, BASE_RELOCATION_BLOCK_HEADER_SIZE)
             .expect("validated relocation header");
@@ -2018,13 +2249,13 @@ fn base_relocation_slots(
             .checked_add(block_size)
             .context("relocation block overflow")?;
         if page != 0 {
-            for entry_offset in (BASE_RELOCATION_BLOCK_HEADER_SIZE as u32..block_size).step_by(2) {
-                let entry_rva = cursor
-                    .checked_add(entry_offset)
-                    .context("relocation entry overflow")?;
-                let entry =
-                    rva_slice(mapped, pe, entry_rva, 2).expect("validated relocation entry");
-                let word = u16::from_le_bytes(entry.try_into().expect("two bytes"));
+            let block = rva_slice(mapped, pe, cursor, usize::try_from(block_size)?)
+                .expect("validated relocation block");
+            for &entry in block[BASE_RELOCATION_BLOCK_HEADER_SIZE..]
+                .as_chunks::<2>()
+                .0
+            {
+                let word = u16::from_le_bytes(entry);
                 slots.push(BaseRelocationSlot {
                     target_rva: page
                         .checked_add(u32::from(word & 0x0fff))
@@ -2327,8 +2558,54 @@ fn canonical_base_relocation_payload(
             }
         }
     }
-    for &entry in &entries {
-        validate_preferred_relocation_value(mapped, pe, entry)?;
+    let validate_entries = |chunk: &[BaseRelocationSlot]| -> Result<()> {
+        let image_end = pe
+            .image_base
+            .checked_add(u64::from(pe.size_of_image))
+            .context("preferred image range overflows")?;
+        let mut cached_section: Option<(u32, u32)> = None;
+        for &entry in chunk {
+            let width = relocation_width(pe, entry.kind)?;
+            let end = entry
+                .target_rva
+                .checked_add(u32::try_from(width)?)
+                .context("relocation target end overflows")?;
+            let in_cached = cached_section
+                .is_some_and(|(start, sec_end)| entry.target_rva >= start && end <= sec_end);
+            let bytes = if in_cached {
+                let at = entry.target_rva as usize;
+                mapped
+                    .get(at..at + width)
+                    .context("relocation target is not section-backed")?
+            } else {
+                let section = pe
+                    .section_for_rva_range(entry.target_rva, width)
+                    .context("relocation target is not section-backed")?;
+                let range = section.virtual_range()?;
+                cached_section = Some((range.start, range.end));
+                let at = entry.target_rva as usize;
+                mapped
+                    .get(at..at + width)
+                    .context("relocation target is not section-backed")?
+            };
+            let value = match pe.pointer_width() {
+                PointerWidth::U32 => {
+                    u64::from(u32::from_le_bytes(bytes.try_into().expect("four bytes")))
+                }
+                PointerWidth::U64 => u64::from_le_bytes(bytes.try_into().expect("eight bytes")),
+            };
+            ensure!(
+                value >= pe.image_base && value < image_end,
+                "relocation target {:#x} does not hold a preferred-image VA",
+                entry.target_rva
+            );
+        }
+        Ok(())
+    };
+    if entries.len() >= 4096 {
+        entries.par_chunks(4096).try_for_each(validate_entries)?;
+    } else {
+        validate_entries(&entries)?;
     }
     validate_tls_relocation_closure(&required, &entries)?;
     emit_base_relocation_payload(&entries)
@@ -2596,8 +2873,6 @@ fn validate_base_relocation_directory(
             .checked_add(block_size)
             .context("relocation block overflow")?;
         ensure!(next <= end, "relocation block exceeds directory");
-        // Linkers emit this eight-byte no-op block for an otherwise empty
-        // relocation directory. It has no PageRVA or entries to retain.
         if page == 0 && block_size == BASE_RELOCATION_BLOCK_HEADER_SIZE as u32 {
             cursor = next;
             continue;
@@ -2607,27 +2882,26 @@ fn validate_base_relocation_directory(
             "relocation PageRVA is not page-aligned"
         );
         ensure!(page < pe.size_of_image, "relocation PageRVA exceeds image");
-        pe.section_containing_rva(page)
+        let page_section = pe
+            .section_containing_rva(page)
             .with_context(|| format!("relocation PageRVA {page:#x} is not section-backed"))?;
-        for entry_offset in (BASE_RELOCATION_BLOCK_HEADER_SIZE as u32..block_size).step_by(2) {
-            let entry = rva_slice(
-                mapped,
-                pe,
-                cursor
-                    .checked_add(entry_offset)
-                    .context("relocation entry overflow")?,
-                2,
-            )
+        let page_section_end = page_section.virtual_range()?.end;
+        let block = rva_slice(mapped, pe, cursor, usize::try_from(block_size)?)
             .context("relocation entry is not section-backed")?;
-            let word = u16::from_le_bytes(entry.try_into().expect("two bytes"));
+        let pointer_width = pe.pointer_width();
+        for &entry in block[BASE_RELOCATION_BLOCK_HEADER_SIZE..]
+            .as_chunks::<2>()
+            .0
+        {
+            let word = u16::from_le_bytes(entry);
             let kind = word >> 12;
             let target = page
                 .checked_add(u32::from(word & 0x0fff))
                 .context("relocation target overflow")?;
-            let width = match (pe.pointer_width(), kind) {
+            let width = match (pointer_width, kind) {
                 (_, IMAGE_REL_BASED_ABSOLUTE) => continue,
-                (PointerWidth::U32, IMAGE_REL_BASED_HIGHLOW) => 4,
-                (PointerWidth::U64, IMAGE_REL_BASED_DIR64) => 8,
+                (PointerWidth::U32, IMAGE_REL_BASED_HIGHLOW) => 4u32,
+                (PointerWidth::U64, IMAGE_REL_BASED_DIR64) => 8u32,
                 _ => bail!("unsupported relocation kind {kind}"),
             };
             relocations = relocations
@@ -2640,8 +2914,10 @@ fn validate_base_relocation_directory(
                 target_end <= pe.size_of_image,
                 "relocation target exceeds image"
             );
-            rva_slice(mapped, pe, target, usize::try_from(width)?)
-                .context("relocation target is not section-backed")?;
+            if target_end > page_section_end || usize::try_from(target_end)? > mapped.len() {
+                rva_slice(mapped, pe, target, usize::try_from(width)?)
+                    .context("relocation target is not section-backed")?;
+            }
         }
         cursor = next;
     }
@@ -2889,28 +3165,42 @@ fn scan_resource_root(mapped: &[u8], pe: &Pe) -> Result<Option<DataDirectory>> {
             }));
         }
     }
-    let mut roots = Vec::new();
-    let mut starts = 0usize;
-    for section in &pe.sections {
-        let range = section.virtual_range()?;
-        for rva in (range.start..range.end.saturating_sub(16)).step_by(4) {
-            starts += 1;
-            ensure!(
-                starts <= MAX_SCAN_STARTS,
-                "resource scan start budget exceeded"
-            );
-            let mut nodes = 0;
-            if let Some(end) = resource_node(mapped, pe, rva, rva, 0, &mut nodes)? {
-                roots.push(DataDirectory {
-                    virtual_address: rva,
-                    size: pe::align_up(end - rva, 4)?,
-                });
-                ensure!(
-                    roots.len() <= MAX_SCAN_CANDIDATES,
-                    "resource scan candidate budget exceeded"
-                );
+    let ranges = scan_ranges(pe)?;
+    let chunks = scan_chunks(&ranges, 16, "resource")?;
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<DataDirectory>> {
+            let mut local = Vec::new();
+            for rva in (chunk.start..chunk.end).step_by(4) {
+                let at = rva as usize;
+                let header = &mapped[at..at + 16];
+                let count = usize::from(u16::from_le_bytes([header[12], header[13]]))
+                    + usize::from(u16::from_le_bytes([header[14], header[15]]));
+                if count == 0 || count > 4096 {
+                    continue;
+                }
+                let mut nodes = 0;
+                if let Some(end) = resource_node(mapped, pe, rva, rva, 0, &mut nodes)? {
+                    local.push(DataDirectory {
+                        virtual_address: rva,
+                        size: pe::align_up(end - rva, 4)?,
+                    });
+                    ensure!(
+                        local.len() <= MAX_SCAN_CANDIDATES,
+                        "resource scan candidate budget exceeded"
+                    );
+                }
             }
-        }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut roots = Vec::new();
+    for chunk_roots in per_chunk {
+        ensure!(
+            roots.len() + chunk_roots.len() <= MAX_SCAN_CANDIDATES,
+            "resource scan candidate budget exceeded"
+        );
+        roots.extend(chunk_roots);
     }
     roots.sort_by_key(|root| (root.virtual_address, root.size));
     roots.dedup();
