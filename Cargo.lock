@@ -402,6 +402,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "hex",
+ "iced-x86",
  "indicatif",
  "libmwemu",
  "rayon",

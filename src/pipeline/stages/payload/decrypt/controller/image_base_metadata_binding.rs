@@ -6,10 +6,8 @@ use crate::pipeline::outcome::{
     RootedNativeControllerGraphNode, RootedNativeControllerNodeKind,
     RootedNativeControllerTerminalProfile, SelectedController, SelectedRootedNativeController,
 };
-use crate::pipeline::stages::payload::nested::{
-    LfsrAlMapCandidate, MAX_AL_PROGRAM_BYTES, crc32_table,
-};
-use crate::util::bytes::{checked_u32_range as checked_range, read_u32, write_u32};
+use crate::pipeline::stages::payload::nested::{LfsrAlMapCandidate, crc32_table};
+use crate::util::bytes::{checked_u32_range as checked_range, read_u32};
 
 use super::super::replay::{AuthenticatedPayloadPlan, PayloadPlanCandidate};
 use super::super::source::BoundPayloadSource;
@@ -19,7 +17,12 @@ use super::codec_relocation::{
     PostStage5Finalizer, replay_exact_post_stage5,
 };
 use super::shared::{
-    self, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE, StageDescriptor,
+    self, AL_PROGRAM_WINDOW_LENGTH, KonnInfo, MAX_STAGE_LIST_ENTRIES, STAGE_DESCRIPTOR_SIZE,
+    StageDescriptor,
+};
+use super::{
+    codec_discovery::{self, Descriptors},
+    common_codec, root_header,
 };
 
 // Every address below is reached from the decoded KONN shell end. They are
@@ -28,46 +31,11 @@ const ROOT_FROM_KONN_SHELL_END: u32 = 0x1a58;
 const ROOT_IMPORT_SIZE: u32 = 0x28;
 const ROOT_ANCHOR_END_BACK: u32 = 0x200;
 const ROOT_LAYOUT_STAMP_RELATIVE: u32 = 0x68;
-const ROOT_PRIMARY_DESCRIPTOR_RELATIVE: u32 = 0x78;
-const ROOT_PRIMARY_LITERAL_RELATIVE: u32 = 0x14;
-const ROOT_STAGE3_CHECKSUM_RELATIVE: u32 = 0x30;
-const ROOT_PRIMARY_CHECKSUM_RELATIVE: u32 = 0x38;
-const ROOT_HEADER_CHECKSUM_LIST_RELATIVE: u32 = 0xb8;
 const ROOT_HEADER_CHECKSUM_LENGTHS: [u32; 4] = [48, 32, 76, 88];
 const ROOT_PRIMARY_SOURCE_RELATIVE: u32 = 0x9188;
 const ROOT_PRIMARY_LENGTH: u32 = 0x10b8;
 const ROOT_STAGE3_CHECKSUM_LENGTH: u32 = 0xdd0;
 const ROOT_PRIMARY_CHECKSUM_LENGTH: u32 = 0x20d0;
-
-const STAGE1_STAGE2_KEY_RELATIVE: u32 = 0xd6c;
-const STAGE1_STAGE3_ACCUMULATOR_RELATIVE: u32 = 0xd70;
-const STAGE1_CHECKSUM_BASE_RELATIVE: u32 = 0xd80;
-const STAGE1_STAGE2_DESCRIPTOR_RELATIVE: u32 = 0xe20;
-const STAGE1_STAGE3_DESCRIPTOR_RELATIVE: u32 = 0xe78;
-const STAGE1_STAGE3B_DESCRIPTOR_RELATIVE: u32 = 0xe88;
-const STAGE1_STAGE4_DESCRIPTOR_RELATIVE: u32 = 0xea8;
-const STAGE1_TERMINAL_DESCRIPTOR_RELATIVE: u32 = 0xef8;
-const CODEC_PARAMETER_RELATIVE: u32 = 0x23c8;
-const CODEC_ACTION_RELATIVE: u32 = 0x2420;
-const CODEC_PARAMETER_DESCRIPTOR_RELATIVES: [u32; 4] = [0, 8, 0x20, 0x28];
-
-const STAGE3_DESTINATION_LENGTH: u32 = 0x1270;
-const STAGE3_LITERAL_RELATIVE: u32 = 0x1254;
-const STAGE3B_DESTINATION_LENGTH: u32 = 0x8b0;
-const STAGE3B_LITERAL_RELATIVE: u32 = 0x7b0;
-const STAGE4_DESTINATION_LENGTH: u32 = 0xec0;
-const STAGE4_ACCUMULATOR_RELATIVE: u32 = 0xd98;
-const STAGE4_LAYER_PROGRAM_RELATIVE: u32 = 0xdf0;
-const STAGE4_LAYER_PROGRAM_WINDOW_LENGTH: u32 = MAX_AL_PROGRAM_BYTES as u32;
-const TERMINAL_DESTINATION_LENGTH: u32 = 0x548c;
-const TERMINAL_MARKER_RELATIVE: u32 = 0x4c40;
-const TERMINAL_PAYLOAD_LIST_SLOT_RELATIVE: u32 = 0x4c80;
-const TERMINAL_CHECKSUM_LIST_SLOT_RELATIVE: u32 = 0x4c88;
-const TERMINAL_IMPORT_LIST_SLOT_RELATIVE: u32 = 0x4ca8;
-const TERMINAL_METADATA_LIST_SLOT_RELATIVE: u32 = 0x4fa8;
-const TERMINAL_KIND_MARKER_RELATIVE: u32 = 0x4ca0;
-const TERMINAL_FILE_PROGRAM_RELATIVE: u32 = 0x5000;
-const TERMINAL_FILE_PROGRAM_WINDOW_LENGTH: u32 = MAX_AL_PROGRAM_BYTES as u32;
 
 const DIRECT_PAYLOAD_LIST_TERMINAL_MARKER: [u8; 8] = *b"pm\0\0cm\0\0";
 const DIRECT_PAYLOAD_LIST_TERMINAL_KIND: [u32; 2] = [0x4000_0000, 1];
@@ -83,6 +51,7 @@ pub(crate) struct Probe {
     root_rva: u32,
     primary_descriptor_rva: u32,
     stage1_rva: u32,
+    stages: Descriptors,
     base_image: Vec<u8>,
     controller_image: Vec<u8>,
     header_checksum: u32,
@@ -208,7 +177,7 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root_rva: u32) -> Result<b
 
     let primary_descriptor_rva = add_rva(
         root_rva,
-        ROOT_PRIMARY_DESCRIPTOR_RELATIVE,
+        root_header::PRIMARY_DESCRIPTOR,
         "native root primary descriptor",
     )?;
     let primary = descriptor(
@@ -241,7 +210,7 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root_rva: u32) -> Result<b
         image,
         add_rva(
             root_rva,
-            ROOT_STAGE3_CHECKSUM_RELATIVE,
+            root_header::SECONDARY_CHECKSUM,
             "native root stage-three checksum",
         )?,
         "native root stage-three checksum",
@@ -262,7 +231,7 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root_rva: u32) -> Result<b
         image,
         add_rva(
             root_rva,
-            ROOT_PRIMARY_CHECKSUM_RELATIVE,
+            root_header::PRIMARY_CHECKSUM,
             "native root primary checksum",
         )?,
         "native root primary checksum",
@@ -281,27 +250,6 @@ fn root_is_well_formed(image: &[u8], info: &KonnInfo, root_rva: u32) -> Result<b
     Ok(true)
 }
 
-fn prepare_header(image: &mut [u8], source: &BoundPayloadSource<'_>, root_rva: u32) -> Result<()> {
-    let pe_header = source
-        .pe
-        .opt
-        .checked_sub(24)
-        .context("PE header offset underflows")?;
-    for (relative, pe_relative) in [(8u32, 0x90usize), (4, 0x94), (40, 0x98), (44, 0x9c)] {
-        write_u32(
-            image,
-            pe_header + pe_relative,
-            read_u32(
-                image,
-                offset(root_rva, relative, "native root header field")?,
-            )?,
-        )?;
-    }
-    write_u32(image, pe_header + 0xb0, 0)?;
-    write_u32(image, pe_header + 0xb4, 0)?;
-    Ok(())
-}
-
 fn header_checksum(
     image: &[u8],
     root_rva: u32,
@@ -310,7 +258,7 @@ fn header_checksum(
 ) -> Result<u32> {
     let mut cursor = add_rva(
         root_rva,
-        ROOT_HEADER_CHECKSUM_LIST_RELATIVE,
+        root_header::HEADER_LIST,
         "native root header-checksum list",
     )?;
     let root_end = add_rva(root_rva, ROOT_CONTROL_LENGTH, "native root control")?;
@@ -389,49 +337,9 @@ fn header_checksum(
     Ok(value)
 }
 
-fn validate_stage2(image: &[u8], info: &KonnInfo, stage: StageDescriptor) -> Result<()> {
-    let outer_end = info[3]
-        .checked_add(info[5])
-        .context("KONN outer range overflows")?;
-    let stage_end = stage
-        .source
-        .checked_add(stage.source_length)
-        .context("native stage-two source range overflows")?;
-    ensure!(
-        stage.source == stage.destination,
-        "native stage-two source and destination differ"
-    );
-    ensure!(
-        stage.source >= info[3] && stage_end <= outer_end,
-        "native stage-two source is outside the KONN-rooted controller range"
-    );
-    ensure!(
-        stage.source_length != 0 && stage.source_length.is_multiple_of(4),
-        "native stage-two source shape is invalid"
-    );
-    ensure!(
-        stage.destination_length != 0 && stage.destination_length < stage.source_length,
-        "native stage-two destination shape is invalid"
-    );
-    range(
-        image,
-        stage.source,
-        stage.source_length,
-        "native stage-two source",
-    )?;
-    range(
-        image,
-        stage.destination,
-        stage.destination_length,
-        "native stage-two destination",
-    )?;
-    Ok(())
-}
-
 fn validate_compressed_in_place_stage(
     image: &[u8],
     stage: StageDescriptor,
-    destination_length: u32,
     label: &str,
 ) -> Result<()> {
     ensure!(
@@ -443,9 +351,7 @@ fn validate_compressed_in_place_stage(
         "native {label} source and destination differ"
     );
     ensure!(
-        stage.source_length != 0
-            && stage.source_length < stage.destination_length
-            && stage.destination_length == destination_length,
+        stage.source_length != 0 && stage.source_length < stage.destination_length,
         "native {label} shape is invalid"
     );
     range(
@@ -463,99 +369,49 @@ fn validate_compressed_in_place_stage(
     Ok(())
 }
 
-fn validate_decoded_stage1(image: &[u8], info: &KonnInfo, stage1_rva: u32) -> Result<()> {
-    let stage2_descriptor_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_STAGE2_DESCRIPTOR_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native stage-two descriptor",
-    )?;
-    validate_stage2(
+fn validate_decoded_stage1(
+    image: &[u8],
+    info: &KonnInfo,
+    stage: StageDescriptor,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Descriptors> {
+    let stages = common_codec::descriptors(image, stage, info, cancellation)?;
+    common_codec::validate_stage2(
         image,
+        descriptor(image, stages.descriptor, "native stage-two descriptor")?,
         info,
-        descriptor(image, stage2_descriptor_rva, "native stage-two descriptor")?,
+        false,
     )?;
-    let _ = read_u32(
-        image,
-        offset(
-            stage1_rva,
-            STAGE1_STAGE2_KEY_RELATIVE,
-            "native stage-two key",
-        )?,
-    )?;
-    stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_CHECKSUM_BASE_RELATIVE,
-        0x28,
-        "native stage checksum descriptors",
-    )?;
-
-    for (relative, destination_length, label) in [
-        (
-            STAGE1_STAGE3_DESCRIPTOR_RELATIVE,
-            STAGE3_DESTINATION_LENGTH,
-            "stage-three",
-        ),
-        (
-            STAGE1_STAGE3B_DESCRIPTOR_RELATIVE,
-            STAGE3B_DESTINATION_LENGTH,
-            "stage-three-b",
-        ),
-        (
-            STAGE1_STAGE4_DESCRIPTOR_RELATIVE,
-            STAGE4_DESTINATION_LENGTH,
-            "stage-four",
-        ),
-        (
-            STAGE1_TERMINAL_DESCRIPTOR_RELATIVE,
-            TERMINAL_DESTINATION_LENGTH,
-            "terminal",
-        ),
-    ] {
-        let at = stage_relative(
-            stage1_rva,
-            ROOT_PRIMARY_LENGTH,
-            relative,
-            STAGE_DESCRIPTOR_SIZE as u32,
-            &format!("native {label} descriptor"),
-        )?;
+    common_codec::stage2_key(image, stage.source, stages.pairs)?;
+    ensure!(
+        stages
+            .pairs
+            .checked_add(0x28)
+            .is_some_and(|end| end <= stage.source + stage.source_length),
+        "native checksum descriptors exceed stage one"
+    );
+    for (at, label) in
+        stages
+            .later
+            .into_iter()
+            .zip(["stage-three", "stage-three-b", "stage-four", "terminal"])
+    {
         validate_compressed_in_place_stage(
             image,
             descriptor(image, at, &format!("native {label} descriptor"))?,
-            destination_length,
             label,
         )?;
     }
-    Ok(())
+    Ok(stages)
 }
 
-fn codec_relative(
-    codec_rva: u32,
-    codec_length: u32,
-    relative: u32,
-    length: u32,
-    label: &str,
-) -> Result<u32> {
-    stage_relative(codec_rva, codec_length, relative, length, label)
-}
 fn replay_codec_actions(
     image: &mut [u8],
-    codec_rva: u32,
-    codec_length: u32,
+    first_action: usize,
     controller_rva: u32,
     controller_length: u32,
     cancellation: Option<&CancellationToken>,
 ) -> Result<()> {
-    let first_action_rva = codec_relative(
-        codec_rva,
-        codec_length,
-        CODEC_ACTION_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native first codec action",
-    )?;
-    let first_action = rva_offset(first_action_rva, "native first codec action")?;
     let kind = read_u32(image, first_action)?;
     ensure!(
         kind & 0x0f == 1,
@@ -585,14 +441,7 @@ fn replay_codec_actions(
     )?;
     shared::transform_shift3_descriptor(image, first_action + 4, cancellation)?;
 
-    let second_action_rva = codec_relative(
-        codec_rva,
-        codec_length,
-        CODEC_ACTION_RELATIVE + STAGE_DESCRIPTOR_SIZE as u32,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native second codec action",
-    )?;
-    let second_action = rva_offset(second_action_rva, "native second codec action")?;
+    let second_action = first_action + STAGE_DESCRIPTOR_SIZE;
     ensure!(
         read_u32(image, second_action)? == 2,
         "native second codec action is not a rooted copy-list dispatch"
@@ -746,11 +595,13 @@ fn parse_direct_payload_list_terminal_profile(
     image: &[u8],
     terminal_rva: u32,
     terminal_length: u32,
+    marker_relative: u32,
+    kind_marker_relative: u32,
 ) -> Result<RootedNativeControllerTerminalProfile> {
     let marker_rva = stage_relative(
         terminal_rva,
         terminal_length,
-        TERMINAL_MARKER_RELATIVE,
+        marker_relative,
         DIRECT_PAYLOAD_LIST_TERMINAL_MARKER.len() as u32,
         "native direct-payload-list terminal marker",
     )?;
@@ -768,7 +619,7 @@ fn parse_direct_payload_list_terminal_profile(
     let kind_rva = stage_relative(
         terminal_rva,
         terminal_length,
-        TERMINAL_KIND_MARKER_RELATIVE,
+        kind_marker_relative,
         8,
         "native direct-payload-list terminal kind marker",
     )?;
@@ -813,19 +664,19 @@ pub(super) fn probe(
         return Ok(None);
     }
 
-    prepare_header(&mut controller_image, source, root_rva)?;
+    root_header::prepare(&mut controller_image, source, root_rva, 0)?;
     let table = crc32_table();
     let header_checksum = header_checksum(&controller_image, root_rva, &table, cancellation)?;
     let primary_descriptor_rva = add_rva(
         root_rva,
-        ROOT_PRIMARY_DESCRIPTOR_RELATIVE,
+        root_header::PRIMARY_DESCRIPTOR,
         "native root primary descriptor",
     )?;
     let primary_checksum = checksum(
         &controller_image,
         add_rva(
             root_rva,
-            ROOT_PRIMARY_CHECKSUM_RELATIVE,
+            root_header::PRIMARY_CHECKSUM,
             "native root primary checksum",
         )?,
         &table,
@@ -835,7 +686,7 @@ pub(super) fn probe(
         &controller_image,
         offset(
             root_rva,
-            ROOT_PRIMARY_LITERAL_RELATIVE,
+            root_header::PRIMARY_LITERAL,
             "native root primary literal",
         )?,
     )?;
@@ -853,13 +704,14 @@ pub(super) fn probe(
         21,
         cancellation,
     )?;
-    validate_decoded_stage1(&controller_image, &info, primary.source)?;
+    let stages = validate_decoded_stage1(&controller_image, &info, primary, cancellation)?;
 
     Ok(Some(Probe {
         info,
         root_rva,
         primary_descriptor_rva,
         stage1_rva: primary.source,
+        stages,
         base_image,
         controller_image,
         header_checksum,
@@ -877,6 +729,7 @@ pub(super) fn recover(
         root_rva,
         primary_descriptor_rva,
         stage1_rva,
+        stages,
         base_image,
         mut controller_image,
         header_checksum,
@@ -885,27 +738,23 @@ pub(super) fn recover(
         cancellation.checkpoint()?;
     }
     let table = crc32_table();
-    let stage2_descriptor_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_STAGE2_DESCRIPTOR_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native stage-two descriptor",
-    )?;
+    let Descriptors {
+        descriptor: stage2_descriptor_rva,
+        pairs: checksum_base_rva,
+        later:
+            [
+                stage3_descriptor_rva,
+                stage3b_descriptor_rva,
+                stage4_descriptor_rva,
+                terminal_descriptor_rva,
+            ],
+    } = stages;
     let stage2 = descriptor(
         &controller_image,
         stage2_descriptor_rva,
         "native stage-two descriptor",
     )?;
-    validate_stage2(&controller_image, &info, stage2)?;
-    let stage2_key = read_u32(
-        &controller_image,
-        offset(
-            stage1_rva,
-            STAGE1_STAGE2_KEY_RELATIVE,
-            "native stage-two key",
-        )?,
-    )?;
+    let stage2_key = common_codec::stage2_key(&controller_image, stage1_rva, checksum_base_rva)?;
     shared::decrypt_rotating_dword_descriptor(
         &mut controller_image,
         usize::try_from(stage2_descriptor_rva)
@@ -915,96 +764,47 @@ pub(super) fn recover(
         cancellation,
     )?;
     let stage2_rva = stage2.source;
+    let controls = common_codec::controls(&controller_image, stage2, &info, cancellation)?;
+    common_codec::require_action_pair(&controls)?;
     replay_codec_actions(
         &mut controller_image,
-        stage2_rva,
-        stage2.source_length,
+        controls.head as usize,
         info[3],
         info[5],
         cancellation,
     )?;
-
-    let parameter_base = codec_relative(
+    let key_rvas = common_codec::read_key_rvas(
+        &mut controller_image,
+        controls.head,
         stage2_rva,
-        stage2.source_length,
-        CODEC_PARAMETER_RELATIVE,
-        CODEC_PARAMETER_DESCRIPTOR_RELATIVES[3] + STAGE_DESCRIPTOR_SIZE as u32,
-        "native codec parameter table",
+        cancellation,
     )?;
-    let mut key_rvas = [0u32; 4];
-    for (slot, relative) in key_rvas
-        .iter_mut()
-        .zip(CODEC_PARAMETER_DESCRIPTOR_RELATIVES)
-    {
-        let parameter = add_rva(
-            parameter_base,
-            relative,
-            "native codec parameter descriptor",
-        )?;
-        shared::transform_shift3_descriptor(
-            &mut controller_image,
-            usize::try_from(parameter)
-                .context("native codec parameter descriptor RVA does not fit usize")?,
-            cancellation,
-        )?;
-        *slot = read_u32(
-            &controller_image,
-            usize::try_from(parameter)
-                .context("native codec parameter descriptor RVA does not fit usize")?,
-        )?;
-        ensure!(*slot != 0, "native codec parameter is null");
-    }
+    ensure!(!key_rvas.contains(&0), "native codec parameter is null");
     let file_decoder_table = shared::snapshot_decoder_table(&controller_image, key_rvas[0])?;
     let layer_decoder_table = shared::snapshot_decoder_table(&controller_image, key_rvas[1])?;
     let (file_raw_aes_key, _) = shared::recover_aes_context(&controller_image, key_rvas[2])?;
     let (layer_raw_aes_key, layer_aes) =
         shared::recover_aes_context(&controller_image, key_rvas[3])?;
 
-    let checksum_base_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_CHECKSUM_BASE_RELATIVE,
-        0x28,
-        "native stage checksum descriptors",
-    )?;
-    let stage3_descriptor_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_STAGE3_DESCRIPTOR_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native stage-three descriptor",
-    )?;
     let stage3 = descriptor(
         &controller_image,
         stage3_descriptor_rva,
         "native stage-three descriptor",
     )?;
-    validate_compressed_in_place_stage(
-        &controller_image,
-        stage3,
-        STAGE3_DESTINATION_LENGTH,
-        "stage-three",
-    )?;
+    validate_compressed_in_place_stage(&controller_image, stage3, "stage-three")?;
     let stage3_key = header_checksum
         ^ checksum(
             &controller_image,
             add_rva(
                 root_rva,
-                ROOT_STAGE3_CHECKSUM_RELATIVE,
+                root_header::SECONDARY_CHECKSUM,
                 "native stage-three checksum",
             )?,
             &table,
             "native stage-three checksum",
         )?
         ^ shared::advance_key(
-            read_u32(
-                &controller_image,
-                offset(
-                    stage1_rva,
-                    STAGE1_STAGE3_ACCUMULATOR_RELATIVE,
-                    "native stage-three accumulator",
-                )?,
-            )?,
+            common_codec::stage3_seed(&controller_image, stage1_rva, checksum_base_rva)?,
             4,
         );
     shared::decrypt_stage(
@@ -1019,28 +819,27 @@ pub(super) fn recover(
     )?;
     let stage3_rva = stage3.destination;
 
-    let stage3b_descriptor_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_STAGE3B_DESCRIPTOR_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native stage-three-b descriptor",
-    )?;
     let stage3b = descriptor(
         &controller_image,
         stage3b_descriptor_rva,
         "native stage-three-b descriptor",
     )?;
-    validate_compressed_in_place_stage(
+    validate_compressed_in_place_stage(&controller_image, stage3b, "stage-three-b")?;
+    let stage3_range = range(
         &controller_image,
-        stage3b,
-        STAGE3B_DESTINATION_LENGTH,
-        "stage-three-b",
+        stage3_rva,
+        stage3.destination_length,
+        "native stage-three",
+    )?;
+    let stage3_literal_relative = codec_discovery::stage_slot(
+        &controller_image[stage3_range],
+        0x8,
+        "native stage-three literal",
     )?;
     let stage3_literal_rva = stage_relative(
         stage3_rva,
         stage3.destination_length,
-        STAGE3_LITERAL_RELATIVE,
+        stage3_literal_relative,
         4,
         "native stage-three literal",
     )?;
@@ -1068,28 +867,27 @@ pub(super) fn recover(
     )?;
     let stage3b_rva = stage3b.destination;
 
-    let stage4_descriptor_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_STAGE4_DESCRIPTOR_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native stage-four descriptor",
-    )?;
     let stage4 = descriptor(
         &controller_image,
         stage4_descriptor_rva,
         "native stage-four descriptor",
     )?;
-    validate_compressed_in_place_stage(
+    validate_compressed_in_place_stage(&controller_image, stage4, "stage-four")?;
+    let stage3b_range = range(
         &controller_image,
-        stage4,
-        STAGE4_DESTINATION_LENGTH,
-        "stage-four",
+        stage3b_rva,
+        stage3b.destination_length,
+        "native stage-three-b",
+    )?;
+    let stage3b_literal_relative = codec_discovery::stage_slot(
+        &controller_image[stage3b_range],
+        0x20,
+        "native stage-three-b literal",
     )?;
     let stage3b_literal_rva = stage_relative(
         stage3b_rva,
         stage3b.destination_length,
-        STAGE3B_LITERAL_RELATIVE,
+        stage3b_literal_relative,
         4,
         "native stage-three-b literal",
     )?;
@@ -1117,42 +915,37 @@ pub(super) fn recover(
     )?;
     let stage4_rva = stage4.destination;
 
-    let terminal_descriptor_rva = stage_relative(
-        stage1_rva,
-        ROOT_PRIMARY_LENGTH,
-        STAGE1_TERMINAL_DESCRIPTOR_RELATIVE,
-        STAGE_DESCRIPTOR_SIZE as u32,
-        "native terminal descriptor",
-    )?;
     let terminal_stage = descriptor(
         &controller_image,
         terminal_descriptor_rva,
         "native terminal descriptor",
     )?;
-    validate_compressed_in_place_stage(
-        &controller_image,
-        terminal_stage,
-        TERMINAL_DESTINATION_LENGTH,
-        "terminal",
-    )?;
+    validate_compressed_in_place_stage(&controller_image, terminal_stage, "terminal")?;
     let terminal_rva = terminal_stage.destination;
+    let stage4_range = range(
+        &controller_image,
+        stage4_rva,
+        stage4.destination_length,
+        "native stage-four",
+    )?;
+    let map_layer = codec_discovery::map_layer(&controller_image[stage4_range])?;
     let layer_program_rva = stage_relative(
         stage4_rva,
         stage4.destination_length,
-        STAGE4_LAYER_PROGRAM_RELATIVE,
-        STAGE4_LAYER_PROGRAM_WINDOW_LENGTH,
+        map_layer.program,
+        AL_PROGRAM_WINDOW_LENGTH,
         "native stage-four layer byte-map program",
     )?;
     let layer_program = shared::exact_lfsr_al_map(
         &controller_image,
         layer_program_rva,
-        STAGE4_LAYER_PROGRAM_WINDOW_LENGTH,
+        AL_PROGRAM_WINDOW_LENGTH,
         "native stage-four layer byte-map program",
     )?;
     let stage4_accumulator_rva = stage_relative(
         stage4_rva,
         stage4.destination_length,
-        STAGE4_ACCUMULATOR_RELATIVE,
+        map_layer.seed,
         4,
         "native stage-four accumulator",
     )?;
@@ -1191,17 +984,30 @@ pub(super) fn recover(
         Some(layer_program.map.as_ref()),
         cancellation,
     )?;
+    let terminal_range = range(
+        &controller_image,
+        terminal_rva,
+        terminal_stage.destination_length,
+        "native terminal",
+    )?;
+    let terminal_layout = codec_discovery::terminal_layout(&controller_image[terminal_range])?;
+    let kind_marker_relative = terminal_layout
+        .kind_marker
+        .context("native terminal kind marker slot is missing")?;
+    let import_list_relative = terminal_layout
+        .import_list
+        .context("native terminal import list slot is missing")?;
     let file_program_rva = stage_relative(
         terminal_rva,
         terminal_stage.destination_length,
-        TERMINAL_FILE_PROGRAM_RELATIVE,
-        TERMINAL_FILE_PROGRAM_WINDOW_LENGTH,
+        terminal_layout.file_program,
+        AL_PROGRAM_WINDOW_LENGTH,
         "native terminal file byte-map program",
     )?;
     let file_program = shared::exact_lfsr_al_map(
         &controller_image,
         file_program_rva,
-        TERMINAL_FILE_PROGRAM_WINDOW_LENGTH,
+        AL_PROGRAM_WINDOW_LENGTH,
         "native terminal file byte-map program",
     )?;
 
@@ -1209,18 +1015,20 @@ pub(super) fn recover(
         &controller_image,
         terminal_rva,
         terminal_stage.destination_length,
+        terminal_layout.marker,
+        kind_marker_relative,
     )?;
     let payload_list_pointer_slot_rva = stage_relative(
         terminal_rva,
         terminal_stage.destination_length,
-        TERMINAL_PAYLOAD_LIST_SLOT_RELATIVE,
+        terminal_layout.payload_list,
         4,
         "native payload-list pointer",
     )?;
     let checksum_list_pointer_slot_rva = stage_relative(
         terminal_rva,
         terminal_stage.destination_length,
-        TERMINAL_CHECKSUM_LIST_SLOT_RELATIVE,
+        terminal_layout.checksum_list,
         4,
         "native checksum-list pointer",
     )?;
@@ -1244,7 +1052,7 @@ pub(super) fn recover(
     let import_list_pointer_slot_rva = stage_relative(
         terminal_rva,
         terminal_stage.destination_length,
-        TERMINAL_IMPORT_LIST_SLOT_RELATIVE,
+        import_list_relative,
         4,
         "native import-list pointer",
     )?;
@@ -1262,7 +1070,7 @@ pub(super) fn recover(
     let metadata_list_pointer_slot_rva = stage_relative(
         terminal_rva,
         terminal_stage.destination_length,
-        TERMINAL_METADATA_LIST_SLOT_RELATIVE,
+        terminal_layout.metadata_list,
         4,
         "native metadata-list pointer",
     )?;
