@@ -1220,12 +1220,16 @@ fn chain_replays(
 ) -> Result<Option<CustomDecoderRejection>> {
     let mut prepared: Option<PreparedCustomDecoder> = None;
     let mut start_parallel = None;
-    if records.len() >= 32
+    let disjoint = if records.len() >= 32
         && records
             .iter()
             .any(|record| record.encoded_length != record.destination_length)
-        && records_have_disjoint_destinations(records, replay.len())?
     {
+        records_disjoint_layout(records, replay.len())?
+    } else {
+        DisjointLayout::None
+    };
+    if disjoint != DisjointLayout::None {
         let mut total_budget = ReplayBudget {
             work: replay_budget.work,
         };
@@ -1280,6 +1284,81 @@ fn chain_replays(
         && let Some(decoder) = prepared.as_ref()
     {
         let tail = &records[first_parallel..];
+        if disjoint == DisjointLayout::Sorted {
+            let mut targets = Vec::with_capacity(tail.len());
+            let mut cursor = 0usize;
+            let mut rest = &mut replay[..];
+            for record in tail {
+                let skip = record.destination_rva - cursor;
+                let (_, after_skip) = rest.split_at_mut(skip);
+                let (dest, after_dest) = after_skip.split_at_mut(record.destination_length);
+                targets.push((record, dest));
+                cursor = record.destination_rva + record.destination_length;
+                rest = after_dest;
+            }
+            enum PendingBlock {
+                NeedsHistory(Vec<u8>),
+                Failed(CustomDecodeError),
+            }
+            let pending = targets
+                .into_par_iter()
+                .map_init(
+                    Vec::new,
+                    |scratch, (record, destination)| -> Result<Option<PendingBlock>> {
+                        if let Some(cancellation) = cancellation {
+                            cancellation.checkpoint()?;
+                        }
+                        transform_payload_block_into(
+                            scratch,
+                            packed,
+                            stream_base,
+                            record,
+                            decryptor,
+                        )?;
+                        post_transform.apply(scratch);
+                        if record.encoded_length == record.destination_length {
+                            destination.copy_from_slice(scratch);
+                            return Ok(None);
+                        }
+                        match decoder.decode_with_history(scratch, &[], destination, true) {
+                            Ok(_) => Ok(None),
+                            Err(CustomDecodeError::HistoryUnderflow { .. }) => {
+                                Ok(Some(PendingBlock::NeedsHistory(scratch.clone())))
+                            }
+                            Err(error) => Ok(Some(PendingBlock::Failed(error))),
+                        }
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+            for (offset, (record, outcome)) in tail.iter().zip(pending).enumerate() {
+                let record_index = first_parallel + offset;
+                replay_budget.reserve(record)?;
+                match outcome {
+                    None => {}
+                    Some(PendingBlock::NeedsHistory(encoded)) => {
+                        let (before, destination_and_after) =
+                            replay.split_at_mut(record.destination_rva);
+                        let destination = &mut destination_and_after[..record.destination_length];
+                        let history = &before[before.len().saturating_sub(4)..];
+                        if let Err(error) =
+                            decoder.decode_with_history(&encoded, history, destination, true)
+                        {
+                            return Ok(Some(CustomDecoderRejection {
+                                record_index,
+                                error,
+                            }));
+                        }
+                    }
+                    Some(PendingBlock::Failed(error)) => {
+                        return Ok(Some(CustomDecoderRejection {
+                            record_index,
+                            error,
+                        }));
+                    }
+                }
+            }
+            return Ok(None);
+        }
         enum BlockOutcome {
             Ready(Vec<u8>),
             NeedsHistory(Vec<u8>),
@@ -1379,7 +1458,14 @@ fn chain_replays(
     Ok(None)
 }
 
-fn records_have_disjoint_destinations(records: &[PayloadBlock], replay_len: usize) -> Result<bool> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DisjointLayout {
+    None,
+    Sorted,
+    Unsorted,
+}
+
+fn records_disjoint_layout(records: &[PayloadBlock], replay_len: usize) -> Result<DisjointLayout> {
     let mut spans = Vec::with_capacity(records.len());
     let mut sorted = true;
     let mut prev_end = 0usize;
@@ -1389,7 +1475,7 @@ fn records_have_disjoint_destinations(records: &[PayloadBlock], replay_len: usiz
             .checked_add(record.destination_length)
             .context("validated replay destination end overflows")?;
         if end > replay_len {
-            return Ok(false);
+            return Ok(DisjointLayout::None);
         }
         if record.destination_rva < prev_end {
             sorted = false;
@@ -1398,10 +1484,14 @@ fn records_have_disjoint_destinations(records: &[PayloadBlock], replay_len: usiz
         spans.push((record.destination_rva, end));
     }
     if sorted {
-        return Ok(true);
+        return Ok(DisjointLayout::Sorted);
     }
     spans.sort_unstable_by_key(|&(start, _)| start);
-    Ok(spans.windows(2).all(|pair| pair[0].1 <= pair[1].0))
+    if spans.windows(2).all(|pair| pair[0].1 <= pair[1].0) {
+        Ok(DisjointLayout::Unsorted)
+    } else {
+        Ok(DisjointLayout::None)
+    }
 }
 
 pub(super) fn chain_prefixes_are_viable(
@@ -1507,7 +1597,7 @@ fn candidate_replay_worker_count(candidate_count: usize, scratch_bytes: usize) -
 
 fn replay_payload_plan_candidate(
     packed: &[u8],
-    mapped: &[u8],
+    mut replay: Vec<u8>,
     block_table: &PayloadBlockTable,
     candidate: PayloadPlanCandidate,
     cancellation: Option<&CancellationToken>,
@@ -1521,7 +1611,6 @@ fn replay_payload_plan_candidate(
         "payload-plan candidate block table diverges from provider table"
     );
     let decryptor = Aes256CbcDecryptor::new(&plan.aes_key);
-    let mut replay = mapped.to_vec();
     let mut payload = Vec::new();
     let mut budget = ReplayBudget::default();
     match chain_replays(
@@ -1547,13 +1636,13 @@ fn replay_payload_plan_candidate(
 
 pub(super) fn authenticate_payload_plan(
     packed: &[u8],
-    mapped: &[u8],
+    replay: Vec<u8>,
     block_table: &PayloadBlockTable,
     candidate: PayloadPlanCandidate,
     cancellation: Option<&CancellationToken>,
 ) -> Result<AuthenticatedPayloadPlan> {
     ensure_decryption_work_bound(&block_table.blocks)?;
-    match replay_payload_plan_candidate(packed, mapped, block_table, candidate, cancellation)? {
+    match replay_payload_plan_candidate(packed, replay, block_table, candidate, cancellation)? {
         Ok(authenticated) => Ok(authenticated),
         Err(rejection) => Err(PayloadPlanAuthenticationError::NoCandidate {
             diagnostics: vec![format!(

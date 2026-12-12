@@ -1870,7 +1870,7 @@ fn authenticates_one_source_derived_plan_with_ordered_destination_overlaps() {
     let block_table = plan.block_table.clone();
     let authenticated = authenticate_payload_plan(
         &packed,
-        &[0; 3],
+        vec![0; 3],
         &block_table,
         PayloadPlanCandidate::new(plan),
         None,
@@ -1903,7 +1903,7 @@ fn single_plan_authentication_rejects_a_nonreplaying_plan() {
 
     let Err(error) = authenticate_payload_plan(
         &[inverse_f8(0)],
-        &[0; 2],
+        vec![0; 2],
         &block_table,
         PayloadPlanCandidate::new(rejected_plan),
         None,

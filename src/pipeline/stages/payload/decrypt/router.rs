@@ -190,7 +190,7 @@ fn authenticate_controller_proposal(
     } = proposal;
     let authenticated = authenticate_payload_plan(
         source.payload_source,
-        &base_image,
+        base_image,
         &block_table,
         candidate,
         cancellation,
