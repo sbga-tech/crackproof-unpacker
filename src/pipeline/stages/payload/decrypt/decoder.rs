@@ -589,6 +589,322 @@ pub(crate) fn decode_custom_stream_with_history(
     decode_custom_stream_with_history_mode(table, source, history, destination, true)
 }
 
+const FAST_LOOKUP_BITS: usize = 12;
+const FAST_LOOKUP_SIZE: usize = 1 << FAST_LOOKUP_BITS;
+const FAST_LOOKUP_MASK: u64 = (FAST_LOOKUP_SIZE as u64) - 1;
+
+pub(super) struct PreparedCustomDecoder {
+    nodes: Vec<u32>,
+    fast: Box<[u32; FAST_LOOKUP_SIZE]>,
+}
+
+impl PreparedCustomDecoder {
+    pub(super) fn new(table: &[u8]) -> Result<Self, CustomDecodeError> {
+        let count = table.len() / CUSTOM_DECODER_NODE_SIZE;
+        if count < CUSTOM_DECODER_ROOT_NODES {
+            return Err(CustomDecodeError::TableTooShort { nodes: count });
+        }
+        let mut nodes = Vec::with_capacity(count);
+        for &[b0, b1, aux] in table.as_chunks::<CUSTOM_DECODER_NODE_SIZE>().0 {
+            let tag = u32::from(u16::from_le_bytes([b0, b1]));
+            nodes.push(tag | (u32::from(aux) << 16));
+        }
+        let mut fast = Box::new([0u32; FAST_LOOKUP_SIZE]);
+        for prefix in 0..FAST_LOOKUP_SIZE {
+            let root = nodes[prefix & 0xff];
+            let root_tag = root & 0xffff;
+            let root_aux = (root >> 16) as usize;
+            if root_tag & 0x8000 != 0 {
+                if root_aux != 0 && root_aux <= FAST_LOOKUP_BITS {
+                    fast[prefix] = ((root_aux as u32) << 16) | (root_tag & 0x7fff);
+                }
+                continue;
+            }
+            let mut bits = root_aux;
+            let mut tag = root_tag;
+            while bits < FAST_LOOKUP_BITS {
+                let branch = (prefix >> bits) & 1;
+                let child = (tag & 0x7fff) as usize + branch;
+                let Some(&node) = nodes.get(child) else {
+                    break;
+                };
+                bits += 1;
+                tag = node & 0xffff;
+                if tag & 0x8000 != 0 {
+                    fast[prefix] = ((bits as u32) << 16) | (tag & 0x7fff);
+                    break;
+                }
+            }
+        }
+        Ok(Self { nodes, fast })
+    }
+
+    #[inline]
+    fn decode_symbol_slow(
+        &self,
+        source: &[u8],
+        bit_offset: usize,
+        total_bits: usize,
+    ) -> Result<(u16, usize), CustomDecodeError> {
+        let byte = bit_offset >> 3;
+        let shift = bit_offset & 7;
+        let b0 = u16::from(source[byte]);
+        let b1 = if byte + 1 < source.len() {
+            u16::from(source[byte + 1])
+        } else {
+            0
+        };
+        let root_index = usize::from((((b0 | (b1 << 8)) >> shift) & 0xff) as u8);
+        let root = self.nodes[root_index];
+        let root_tag = root & 0xffff;
+        let root_aux = (root >> 16) as usize;
+        if root_tag & 0x8000 != 0 {
+            if root_aux == 0 || root_aux > CUSTOM_DECODER_MAX_CODE_BITS {
+                return Err(CustomDecodeError::InvalidOrCyclicCode { bits: root_aux });
+            }
+            let end = bit_offset
+                .checked_add(root_aux)
+                .ok_or(CustomDecodeError::ArithmeticOverflow)?;
+            if end > total_bits {
+                return Err(CustomDecodeError::SourceExhausted {
+                    bit_offset: total_bits,
+                });
+            }
+            return Ok(((root_tag & 0x7fff) as u16, root_aux));
+        }
+        let mut bits = root_aux;
+        let mut tag = root_tag;
+        loop {
+            if bits >= CUSTOM_DECODER_MAX_CODE_BITS {
+                return Err(CustomDecodeError::InvalidOrCyclicCode {
+                    bits: bits.saturating_add(1),
+                });
+            }
+            let branch_offset = bit_offset
+                .checked_add(bits)
+                .ok_or(CustomDecodeError::ArithmeticOverflow)?;
+            if branch_offset >= total_bits {
+                return Err(CustomDecodeError::SourceExhausted {
+                    bit_offset: branch_offset,
+                });
+            }
+            let branch = usize::from((source[branch_offset >> 3] >> (branch_offset & 7)) & 1);
+            bits += 1;
+            let child = (tag & 0x7fff) as usize + branch;
+            let Some(&node) = self.nodes.get(child) else {
+                return Err(CustomDecodeError::NodeOutOfBounds {
+                    index: child,
+                    nodes: self.nodes.len(),
+                });
+            };
+            tag = node & 0xffff;
+            if tag & 0x8000 != 0 {
+                return Ok(((tag & 0x7fff) as u16, bits));
+            }
+        }
+    }
+
+    pub(super) fn decode_with_history(
+        &self,
+        source: &[u8],
+        history: &[u8],
+        destination: &mut [u8],
+        allow_zero_width_controls: bool,
+    ) -> Result<CustomDecodeStats, CustomDecodeError> {
+        if source.is_empty() {
+            return Err(CustomDecodeError::EmptySource);
+        }
+        if destination.is_empty() {
+            return Err(CustomDecodeError::EmptyDestination);
+        }
+        let total_bits = source
+            .len()
+            .checked_mul(8)
+            .ok_or(CustomDecodeError::ArithmeticOverflow)?;
+        let mut source_bits = 0usize;
+        let mut written = 0usize;
+        let mut pending = 0usize;
+        while written < destination.len() {
+            if source_bits >= total_bits {
+                return Err(CustomDecodeError::SourceExhausted {
+                    bit_offset: source_bits,
+                });
+            }
+            let byte = source_bits >> 3;
+            let shift = source_bits & 7;
+            let (symbol, symbol_bits) = if byte + 8 <= source.len() {
+                let window =
+                    u64::from_le_bytes(source[byte..byte + 8].try_into().unwrap()) >> shift;
+                let entry = self.fast[(window & FAST_LOOKUP_MASK) as usize];
+                if entry != 0 {
+                    ((entry & 0x7fff) as u16, (entry >> 16) as usize)
+                } else {
+                    self.decode_symbol_slow(source, source_bits, total_bits)?
+                }
+            } else {
+                let b0 = u32::from(source[byte]);
+                let b1 = if byte + 1 < source.len() {
+                    u32::from(source[byte + 1])
+                } else {
+                    0
+                };
+                let b2 = if byte + 2 < source.len() {
+                    u32::from(source[byte + 2])
+                } else {
+                    0
+                };
+                let window = (b0 | (b1 << 8) | (b2 << 16)) >> shift;
+                let entry = self.fast[(window & (FAST_LOOKUP_MASK as u32)) as usize];
+                if entry != 0 {
+                    let bits = (entry >> 16) as usize;
+                    if source_bits + bits <= total_bits {
+                        ((entry & 0x7fff) as u16, bits)
+                    } else {
+                        return Err(CustomDecodeError::SourceExhausted {
+                            bit_offset: total_bits,
+                        });
+                    }
+                } else {
+                    self.decode_symbol_slow(source, source_bits, total_bits)?
+                }
+            };
+            source_bits += symbol_bits;
+
+            let argument = usize::from(symbol & 0xff);
+            match symbol & 0x300 {
+                0 => {
+                    destination[written] = argument as u8;
+                    written += 1;
+                }
+                0x100 => {
+                    if argument == 0 && !allow_zero_width_controls {
+                        return Err(CustomDecodeError::InvalidRepeatWidth { width: argument });
+                    }
+                    if pending >= 0x100 {
+                        return Err(CustomDecodeError::PendingPrefix { pending });
+                    }
+                    pending = if pending == 0 {
+                        argument
+                    } else {
+                        (pending << 8) | argument
+                    };
+                }
+                0x200 => {
+                    if !matches!(argument, 0 | 1 | 2 | 4)
+                        || (argument == 0 && !allow_zero_width_controls)
+                    {
+                        return Err(CustomDecodeError::InvalidRepeatWidth { width: argument });
+                    }
+                    let repetitions = if pending == 0 { 1 } else { pending };
+                    pending = 0;
+                    let amount = repetitions
+                        .checked_mul(argument)
+                        .ok_or(CustomDecodeError::ArithmeticOverflow)?;
+                    let remaining = destination.len() - written;
+                    if amount > remaining {
+                        return Err(CustomDecodeError::DestinationOverflow {
+                            requested: amount,
+                            remaining,
+                        });
+                    }
+                    if argument != 0 {
+                        let history_needed = argument.saturating_sub(written);
+                        if history_needed > history.len() {
+                            return Err(CustomDecodeError::HistoryUnderflow {
+                                required: argument,
+                                written: written
+                                    .checked_add(history.len())
+                                    .ok_or(CustomDecodeError::ArithmeticOverflow)?,
+                            });
+                        }
+                        let mut pattern = [0u8; 4];
+                        for (index, byte) in pattern[..argument].iter_mut().enumerate() {
+                            *byte = if index < history_needed {
+                                history[history.len() - history_needed + index]
+                            } else {
+                                destination[written + index - argument]
+                            };
+                        }
+                        let out = &mut destination[written..written + amount];
+                        match argument {
+                            1 => out.fill(pattern[0]),
+                            2 => {
+                                let p = [pattern[0], pattern[1]];
+                                out.as_chunks_mut::<2>().0.fill(p);
+                            }
+                            4 => out.as_chunks_mut::<4>().0.fill(pattern),
+                            _ => unreachable!(),
+                        }
+                    }
+                    written += amount;
+                }
+                0x300 => {
+                    let length = argument;
+                    if length == 0 && !allow_zero_width_controls {
+                        return Err(CustomDecodeError::InvalidRepeatWidth { width: length });
+                    }
+                    let gap = pending;
+                    pending = 0;
+                    let remaining = destination.len() - written;
+                    if length > remaining {
+                        return Err(CustomDecodeError::DestinationOverflow {
+                            requested: length,
+                            remaining,
+                        });
+                    }
+                    let distance = gap
+                        .checked_add(length)
+                        .ok_or(CustomDecodeError::ArithmeticOverflow)?;
+                    let history_needed = distance.saturating_sub(written);
+                    if history_needed > history.len() {
+                        return Err(CustomDecodeError::HistoryUnderflow {
+                            required: distance,
+                            written: written
+                                .checked_add(history.len())
+                                .ok_or(CustomDecodeError::ArithmeticOverflow)?,
+                        });
+                    }
+                    if history_needed == 0 {
+                        let src = written - distance;
+                        if distance >= length {
+                            destination.copy_within(src..src + length, written);
+                        } else {
+                            for index in 0..length {
+                                destination[written + index] = destination[src + index];
+                            }
+                        }
+                    } else {
+                        for index in 0..length {
+                            destination[written + index] = if index < history_needed {
+                                history[history.len() - history_needed + index]
+                            } else {
+                                destination[written + index - distance]
+                            };
+                        }
+                    }
+                    written += length;
+                }
+                _ => unreachable!("token class is masked to two bits"),
+            }
+        }
+        if pending != 0 {
+            return Err(CustomDecodeError::PendingPrefix { pending });
+        }
+        let consumed_bytes = source_bits / 8 + usize::from(!source_bits.is_multiple_of(8));
+        if consumed_bytes != source.len() {
+            return Err(CustomDecodeError::SourceLengthMismatch {
+                consumed_bytes,
+                source_bytes: source.len(),
+            });
+        }
+        Ok(CustomDecodeStats {
+            source_bits_consumed: source_bits,
+            source_bytes_consumed: consumed_bytes,
+            destination_bytes_written: written,
+        })
+    }
+}
+
 /// Decodes the native custom Huffman/LZ/RLE stream into caller-owned storage.
 ///
 /// This standalone form has no bytes before `destination`; image-backed

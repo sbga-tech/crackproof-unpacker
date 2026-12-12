@@ -25,9 +25,10 @@ use crate::pipeline::stages::payload::nested::{
 };
 
 use super::aes::{AES_256_KEY_SIZE, Aes256CbcDecryptor};
-use super::decoder::CustomDecodeError;
-
-use super::decoder::{CustomDecoderSource, decode_custom_stream_with_history_source_mode};
+use super::decoder::{
+    CustomDecodeError, CustomDecoderSource, PreparedCustomDecoder,
+    decode_custom_stream_with_history_source_mode,
+};
 #[cfg(test)]
 use super::source::derive_payload_stream_provenance;
 
@@ -36,8 +37,7 @@ use super::{
     scan_aes_contexts_in_range_with_cancellation,
 };
 use super::{
-    DecoderCandidate, PayloadBlock, PayloadBlockTable, decode_custom_stream_with_history,
-    merged_payload_block_destination_ranges,
+    DecoderCandidate, PayloadBlock, PayloadBlockTable, merged_payload_block_destination_ranges,
 };
 #[cfg(test)]
 use super::{discover_decoder_candidates, discover_payload_block_table};
@@ -1218,6 +1218,123 @@ fn chain_replays(
     payload: &mut Vec<u8>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<CustomDecoderRejection>> {
+    let mut prepared: Option<PreparedCustomDecoder> = None;
+    let mut start_parallel = None;
+    if records.len() >= 32
+        && records
+            .iter()
+            .any(|record| record.encoded_length != record.destination_length)
+        && records_have_disjoint_destinations(records, replay.len())?
+    {
+        let mut total_budget = ReplayBudget {
+            work: replay_budget.work,
+        };
+        let mut budget_fits = true;
+        for record in records {
+            if total_budget.reserve(record).is_err() {
+                budget_fits = false;
+                break;
+            }
+        }
+        if budget_fits {
+            for (record_index, record) in records.iter().enumerate() {
+                if let Some(cancellation) = cancellation {
+                    cancellation.checkpoint()?;
+                }
+                replay_budget.reserve(record)?;
+                transform_payload_block_into(payload, packed, stream_base, record, decryptor)?;
+                post_transform.apply(payload);
+                let (before, destination_and_after) = replay.split_at_mut(record.destination_rva);
+                let destination = &mut destination_and_after[..record.destination_length];
+                if record.encoded_length == record.destination_length {
+                    destination.copy_from_slice(payload);
+                    continue;
+                }
+                let decoder = match prepared.as_ref() {
+                    Some(decoder) => decoder,
+                    None => match PreparedCustomDecoder::new(decoder_table) {
+                        Ok(decoder) => prepared.insert(decoder),
+                        Err(error) => {
+                            return Ok(Some(CustomDecoderRejection {
+                                record_index,
+                                error,
+                            }));
+                        }
+                    },
+                };
+                let history = &before[before.len().saturating_sub(4)..];
+                if let Err(error) = decoder.decode_with_history(payload, history, destination, true)
+                {
+                    return Ok(Some(CustomDecoderRejection {
+                        record_index,
+                        error,
+                    }));
+                }
+                start_parallel = Some(record_index + 1);
+                break;
+            }
+        }
+    }
+
+    if let Some(first_parallel) = start_parallel
+        && let Some(decoder) = prepared.as_ref()
+    {
+        let tail = &records[first_parallel..];
+        enum BlockOutcome {
+            Ready(Vec<u8>),
+            NeedsHistory(Vec<u8>),
+            Failed(CustomDecodeError),
+        }
+        let outcomes = tail
+            .par_iter()
+            .map_init(Vec::new, |scratch, record| -> Result<BlockOutcome> {
+                if let Some(cancellation) = cancellation {
+                    cancellation.checkpoint()?;
+                }
+                transform_payload_block_into(scratch, packed, stream_base, record, decryptor)?;
+                post_transform.apply(scratch);
+                if record.encoded_length == record.destination_length {
+                    return Ok(BlockOutcome::Ready(scratch.clone()));
+                }
+                let mut out = vec![0u8; record.destination_length];
+                match decoder.decode_with_history(scratch, &[], &mut out, true) {
+                    Ok(_) => Ok(BlockOutcome::Ready(out)),
+                    Err(CustomDecodeError::HistoryUnderflow { .. }) => {
+                        Ok(BlockOutcome::NeedsHistory(scratch.clone()))
+                    }
+                    Err(error) => Ok(BlockOutcome::Failed(error)),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (offset, (record, outcome)) in tail.iter().zip(outcomes).enumerate() {
+            let record_index = first_parallel + offset;
+            replay_budget.reserve(record)?;
+            let (before, destination_and_after) = replay.split_at_mut(record.destination_rva);
+            let destination = &mut destination_and_after[..record.destination_length];
+            match outcome {
+                BlockOutcome::Ready(bytes) => destination.copy_from_slice(&bytes),
+                BlockOutcome::NeedsHistory(encoded) => {
+                    let history = &before[before.len().saturating_sub(4)..];
+                    if let Err(error) =
+                        decoder.decode_with_history(&encoded, history, destination, true)
+                    {
+                        return Ok(Some(CustomDecoderRejection {
+                            record_index,
+                            error,
+                        }));
+                    }
+                }
+                BlockOutcome::Failed(error) => {
+                    return Ok(Some(CustomDecoderRejection {
+                        record_index,
+                        error,
+                    }));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
     for (record_index, record) in records.iter().enumerate() {
         if let Some(cancellation) = cancellation {
             cancellation.checkpoint()?;
@@ -1239,10 +1356,20 @@ fn chain_replays(
             destination.copy_from_slice(payload);
             continue;
         }
+        let decoder = match prepared.as_ref() {
+            Some(decoder) => decoder,
+            None => match PreparedCustomDecoder::new(decoder_table) {
+                Ok(decoder) => prepared.insert(decoder),
+                Err(error) => {
+                    return Ok(Some(CustomDecoderRejection {
+                        record_index,
+                        error,
+                    }));
+                }
+            },
+        };
         let history = &before[before.len().saturating_sub(4)..];
-        if let Err(error) =
-            decode_custom_stream_with_history(decoder_table, payload, history, destination)
-        {
+        if let Err(error) = decoder.decode_with_history(payload, history, destination, true) {
             return Ok(Some(CustomDecoderRejection {
                 record_index,
                 error,
@@ -1250,6 +1377,31 @@ fn chain_replays(
         }
     }
     Ok(None)
+}
+
+fn records_have_disjoint_destinations(records: &[PayloadBlock], replay_len: usize) -> Result<bool> {
+    let mut spans = Vec::with_capacity(records.len());
+    let mut sorted = true;
+    let mut prev_end = 0usize;
+    for record in records {
+        let end = record
+            .destination_rva
+            .checked_add(record.destination_length)
+            .context("validated replay destination end overflows")?;
+        if end > replay_len {
+            return Ok(false);
+        }
+        if record.destination_rva < prev_end {
+            sorted = false;
+        }
+        prev_end = end;
+        spans.push((record.destination_rva, end));
+    }
+    if sorted {
+        return Ok(true);
+    }
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    Ok(spans.windows(2).all(|pair| pair[0].1 <= pair[1].0))
 }
 
 pub(super) fn chain_prefixes_are_viable(
