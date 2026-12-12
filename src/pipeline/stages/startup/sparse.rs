@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 
 use crate::pe::Pe;
 
@@ -243,17 +244,23 @@ pub(crate) fn decode_sparse_text_pages_in_place(
         end <= mapped.len(),
         "sparse executable .text range exceeds image"
     );
-
-    for page_start in (start..end).step_by(SPARSE_PAGE_SIZE) {
-        let mut key = sparse_initial_key(page_start, text_size_mask, page_key)?;
-        for block in 0..SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE {
-            let (byte_offset, mask) = block_edit(&mut key, block as u32);
-            if block == 0 {
-                continue;
+    ensure!(
+        u32::try_from(end).is_ok(),
+        "sparse executable-page RVA exceeds u32"
+    );
+    mapped[start..end]
+        .par_chunks_exact_mut(SPARSE_PAGE_SIZE)
+        .enumerate()
+        .for_each(|(page_index, page)| {
+            let page_start = start + page_index * SPARSE_PAGE_SIZE;
+            let mut key = sparse_initial_key(page_start, text_size_mask, page_key)
+                .expect("validated sparse page RVA fits u32");
+            for block in 0..SPARSE_PAGE_SIZE / SPARSE_BLOCK_SIZE {
+                let (byte_offset, mask) = block_edit(&mut key, block as u32);
+                if block != 0 {
+                    page[block * SPARSE_BLOCK_SIZE + byte_offset] ^= mask;
+                }
             }
-            let offset = page_start + block * SPARSE_BLOCK_SIZE + byte_offset;
-            mapped[offset] ^= mask;
-        }
-    }
+        });
     Ok(())
 }

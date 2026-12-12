@@ -1,9 +1,9 @@
+use super::super::*;
 use crate::pe::Pe;
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
-
-use super::super::*;
 const MAX_SEMANTIC_VENEERS: usize = 4_096;
 const MAX_EXECUTABLE_JUMPS: usize = 65_536;
 const MAX_STARTUP_DATA_LEN: u32 = 0x7f;
@@ -296,89 +296,114 @@ struct StandaloneMsvcVeneer {
     cookie_complement_rva: u32,
 }
 
+fn executable_chunks(executable_ranges: &[Range<u32>], item_len: usize) -> Vec<Range<u32>> {
+    const CHUNK_BYTES: u32 = 256 * 1024;
+    let mut chunks = Vec::new();
+    for range in executable_ranges {
+        let Some(end) = range.end.checked_sub(item_len as u32) else {
+            continue;
+        };
+        if end < range.start {
+            continue;
+        }
+        let limit = end + 1;
+        let mut cursor = range.start;
+        while cursor < limit {
+            let next = cursor.saturating_add(CHUNK_BYTES).min(limit);
+            chunks.push(cursor..next);
+            cursor = next;
+        }
+    }
+    chunks
+}
+
 fn standalone_msvc_veneers(
     mapped: &[u8],
     pe: &Pe,
     executable_ranges: &[Range<u32>],
 ) -> Result<Vec<StandaloneMsvcVeneer>> {
+    let chunks = executable_chunks(executable_ranges, SEMANTIC_VENEER_LEN);
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<StandaloneMsvcVeneer>> {
+            let slice_len = usize::try_from(chunk.end - chunk.start)
+                .context("I386 veneer chunk length does not fit usize")?
+                + SEMANTIC_VENEER_LEN
+                - 1;
+            let bytes = mapped_bytes(mapped, chunk.start, slice_len)?;
+            let mut local = Vec::new();
+            for (offset, window) in bytes.windows(SEMANTIC_VENEER_LEN).enumerate() {
+                if window[0] != 0xe8 || window[5..10] != [0xe9, 0, 0, 0, 0] {
+                    continue;
+                }
+                let entry_rva = chunk.start + offset as u32;
+                let Some(cookie_initializer_rva) = direct_rel32_target(mapped, entry_rva, 0xe8)?
+                else {
+                    continue;
+                };
+                let Some(startup_rva) = entry_rva.checked_add(SEMANTIC_VENEER_LEN as u32) else {
+                    continue;
+                };
+                if !is_executable_range(
+                    executable_ranges,
+                    cookie_initializer_rva,
+                    I386_COOKIE_EVIDENCE_LEN,
+                )? {
+                    continue;
+                }
+                let Some((cookie_rva, cookie_complement_rva)) = i386_security_cookie_evidence(
+                    mapped,
+                    pe,
+                    executable_ranges,
+                    cookie_initializer_rva,
+                    true,
+                )?
+                else {
+                    continue;
+                };
+                let Some(startup) =
+                    crt_startup_evidence(mapped, pe, executable_ranges, startup_rva)?
+                else {
+                    continue;
+                };
+                if !i386_seh_startup_helper_evidence(
+                    mapped,
+                    pe,
+                    executable_ranges,
+                    startup.crt_helper_target_rva,
+                    cookie_rva,
+                )? {
+                    continue;
+                }
+                ensure!(
+                    local.len() < MAX_SEMANTIC_VENEERS,
+                    "standalone I386 MSVC OEP candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
+                );
+                local.push(StandaloneMsvcVeneer {
+                    veneer: SemanticVeneer {
+                        entry_rva,
+                        veneer_call_target_rva: cookie_initializer_rva,
+                        veneer_helper_target_rva: cookie_initializer_rva,
+                        startup_rva,
+                        crt_call_target_rva: startup.crt_call_target_rva,
+                        crt_helper_target_rva: startup.crt_helper_target_rva,
+                        startup_data_rva: startup.startup_data_rva,
+                        startup_data_len: startup.startup_data_len,
+                    },
+                    cookie_rva,
+                    cookie_complement_rva,
+                });
+            }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut veneers = Vec::new();
-    for range in executable_ranges {
-        let Some(last_rva) = range.end.checked_sub(SEMANTIC_VENEER_LEN as u32) else {
-            continue;
-        };
-        if last_rva < range.start {
-            continue;
-        }
-
-        for entry_rva in range.start..=last_rva {
-            let Some(cookie_initializer_rva) = direct_rel32_target(mapped, entry_rva, 0xe8)? else {
-                continue;
-            };
-            let jump_rva = entry_rva
-                .checked_add(DIRECT_REL32_LEN as u32)
-                .context("standalone I386 MSVC OEP JMP RVA overflow")?;
-            let Some(startup_rva) = direct_rel32_target(mapped, jump_rva, 0xe9)? else {
-                continue;
-            };
-            let expected_startup_rva = jump_rva
-                .checked_add(DIRECT_REL32_LEN as u32)
-                .context("standalone I386 MSVC OEP startup RVA overflow")?;
-            if startup_rva != expected_startup_rva {
-                continue;
-            }
-            if !is_executable_range(
-                executable_ranges,
-                cookie_initializer_rva,
-                I386_COOKIE_EVIDENCE_LEN,
-            )? {
-                continue;
-            }
-            let Some((cookie_rva, cookie_complement_rva)) = i386_security_cookie_evidence(
-                mapped,
-                pe,
-                executable_ranges,
-                cookie_initializer_rva,
-                true,
-            )?
-            else {
-                continue;
-            };
-            let Some(startup) = crt_startup_evidence(mapped, pe, executable_ranges, startup_rva)?
-            else {
-                continue;
-            };
-            if !i386_seh_startup_helper_evidence(
-                mapped,
-                pe,
-                executable_ranges,
-                startup.crt_helper_target_rva,
-                cookie_rva,
-            )? {
-                continue;
-            }
-
-            ensure!(
-                veneers.len() < MAX_SEMANTIC_VENEERS,
-                "standalone I386 MSVC OEP candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
-            );
-            veneers
-                .try_reserve(1)
-                .context("reserving standalone I386 MSVC OEP candidate")?;
-            veneers.push(StandaloneMsvcVeneer {
-                veneer: SemanticVeneer {
-                    entry_rva,
-                    veneer_call_target_rva: cookie_initializer_rva,
-                    veneer_helper_target_rva: cookie_initializer_rva,
-                    startup_rva,
-                    crt_call_target_rva: startup.crt_call_target_rva,
-                    crt_helper_target_rva: startup.crt_helper_target_rva,
-                    startup_data_rva: startup.startup_data_rva,
-                    startup_data_len: startup.startup_data_len,
-                },
-                cookie_rva,
-                cookie_complement_rva,
-            });
-        }
+    for chunk_veneers in per_chunk {
+        ensure!(
+            veneers.len() + chunk_veneers.len() <= MAX_SEMANTIC_VENEERS,
+            "standalone I386 MSVC OEP candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
+        );
+        veneers.extend(chunk_veneers);
     }
     Ok(veneers)
 }
@@ -530,64 +555,70 @@ fn semantic_veneers(
     pe: &Pe,
     executable_ranges: &[Range<u32>],
 ) -> Result<Vec<SemanticVeneer>> {
+    let chunks = executable_chunks(executable_ranges, SEMANTIC_VENEER_LEN);
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<SemanticVeneer>> {
+            let slice_len = usize::try_from(chunk.end - chunk.start)
+                .context("I386 veneer chunk length does not fit usize")?
+                + SEMANTIC_VENEER_LEN
+                - 1;
+            let bytes = mapped_bytes(mapped, chunk.start, slice_len)?;
+            let mut local = Vec::new();
+            for (offset, window) in bytes.windows(SEMANTIC_VENEER_LEN).enumerate() {
+                if window[0] != 0xe8 || window[DIRECT_REL32_LEN] != 0xe9 {
+                    continue;
+                }
+                let entry_rva = chunk.start + offset as u32;
+                let Some(veneer_call_target_rva) = direct_rel32_target(mapped, entry_rva, 0xe8)?
+                else {
+                    continue;
+                };
+                let Some((veneer_helper_target_rva, veneer_direct_callee)) =
+                    helper_target(mapped, executable_ranges, veneer_call_target_rva)?
+                else {
+                    continue;
+                };
+                let jump_rva = entry_rva
+                    .checked_add(DIRECT_REL32_LEN as u32)
+                    .context("semantic veneer JMP RVA overflow")?;
+                let Some(startup_rva) = direct_rel32_target(mapped, jump_rva, 0xe9)? else {
+                    continue;
+                };
+                let Some(startup) =
+                    crt_startup_evidence(mapped, pe, executable_ranges, startup_rva)?
+                else {
+                    continue;
+                };
+                if veneer_direct_callee != startup.direct_callee {
+                    continue;
+                }
+                ensure!(
+                    local.len() < MAX_SEMANTIC_VENEERS,
+                    "semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
+                );
+                local.push(SemanticVeneer {
+                    entry_rva,
+                    veneer_call_target_rva,
+                    veneer_helper_target_rva,
+                    startup_rva,
+                    crt_call_target_rva: startup.crt_call_target_rva,
+                    crt_helper_target_rva: startup.crt_helper_target_rva,
+                    startup_data_rva: startup.startup_data_rva,
+                    startup_data_len: startup.startup_data_len,
+                });
+            }
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut veneers = Vec::new();
-
-    for range in executable_ranges {
-        let Some(last_rva) = range.end.checked_sub(SEMANTIC_VENEER_LEN as u32) else {
-            continue;
-        };
-        if last_rva < range.start {
-            continue;
-        }
-
-        for entry_rva in range.start..=last_rva {
-            if mapped_bytes(mapped, entry_rva, 1)?[0] != 0xe8 {
-                continue;
-            }
-
-            let Some(veneer_call_target_rva) = direct_rel32_target(mapped, entry_rva, 0xe8)? else {
-                continue;
-            };
-            let Some((veneer_helper_target_rva, veneer_direct_callee)) =
-                helper_target(mapped, executable_ranges, veneer_call_target_rva)?
-            else {
-                continue;
-            };
-
-            let jump_rva = entry_rva
-                .checked_add(DIRECT_REL32_LEN as u32)
-                .context("semantic veneer JMP RVA overflow")?;
-            let Some(startup_rva) = direct_rel32_target(mapped, jump_rva, 0xe9)? else {
-                continue;
-            };
-            let Some(startup) = crt_startup_evidence(mapped, pe, executable_ranges, startup_rva)?
-            else {
-                continue;
-            };
-            if veneer_direct_callee != startup.direct_callee {
-                continue;
-            }
-
-            ensure!(
-                veneers.len() < MAX_SEMANTIC_VENEERS,
-                "semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
-            );
-            veneers
-                .try_reserve(1)
-                .context("reserving semantic veneer candidate")?;
-            veneers.push(SemanticVeneer {
-                entry_rva,
-                veneer_call_target_rva,
-                veneer_helper_target_rva,
-                startup_rva,
-                crt_call_target_rva: startup.crt_call_target_rva,
-                crt_helper_target_rva: startup.crt_helper_target_rva,
-                startup_data_rva: startup.startup_data_rva,
-                startup_data_len: startup.startup_data_len,
-            });
-        }
+    for chunk_veneers in per_chunk {
+        ensure!(
+            veneers.len() + chunk_veneers.len() <= MAX_SEMANTIC_VENEERS,
+            "semantic veneer candidate budget of {MAX_SEMANTIC_VENEERS} exceeded"
+        );
+        veneers.extend(chunk_veneers);
     }
-
     Ok(veneers)
 }
 
@@ -606,26 +637,52 @@ pub(crate) fn executable_jumps(
             },
         );
     }
-    let mut jump_count = 0usize;
+    if veneers.is_empty() {
+        return Ok(jumps);
+    }
+    let mut sorted_targets: Vec<u32> = veneers.iter().map(|v| v.entry_rva).collect();
+    sorted_targets.sort_unstable();
+    sorted_targets.dedup();
+    let min_target = sorted_targets[0];
+    let max_target = *sorted_targets.last().unwrap();
 
-    for range in executable_ranges {
-        let Some(last_rva) = range.end.checked_sub(DIRECT_REL32_LEN as u32) else {
-            continue;
-        };
-        if last_rva < range.start {
-            continue;
-        }
-
-        for rva in range.start..=last_rva {
-            if mapped_bytes(mapped, rva, 1)?[0] != 0xe9 {
-                continue;
+    let chunks = executable_chunks(executable_ranges, DIRECT_REL32_LEN);
+    let per_chunk = chunks
+        .par_iter()
+        .map(|chunk| -> Result<Vec<(u32, u32)>> {
+            let slice_len = usize::try_from(chunk.end - chunk.start)
+                .context("I386 jump chunk length does not fit usize")?
+                + DIRECT_REL32_LEN
+                - 1;
+            let bytes = mapped_bytes(mapped, chunk.start, slice_len)?;
+            let mut hits = Vec::new();
+            for (offset, window) in bytes.windows(DIRECT_REL32_LEN).enumerate() {
+                if window[0] != 0xe9 {
+                    continue;
+                }
+                let rva = chunk.start + offset as u32;
+                let disp = i64::from(i32::from_le_bytes(window[1..5].try_into().unwrap()));
+                let target = i64::from(rva) + DIRECT_REL32_LEN as i64 + disp;
+                let Ok(target_rva) = u32::try_from(target) else {
+                    continue;
+                };
+                if target_rva < min_target || target_rva > max_target {
+                    continue;
+                }
+                if sorted_targets.binary_search(&target_rva).is_ok() {
+                    ensure!(
+                        hits.len() < MAX_EXECUTABLE_JUMPS,
+                        "matched executable E9 rel32 predecessor budget of {MAX_EXECUTABLE_JUMPS} exceeded"
+                    );
+                    hits.push((target_rva, rva));
+                }
             }
-            let Some(target) = direct_rel32_target(mapped, rva, 0xe9)? else {
-                continue;
-            };
-            let Some(predecessors) = jumps.get_mut(&target) else {
-                continue;
-            };
+            Ok(hits)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut jump_count = 0usize;
+    for hits in per_chunk {
+        for (target_rva, rva) in hits {
             jump_count = jump_count
                 .checked_add(1)
                 .context("matched executable E9 rel32 predecessor count overflow")?;
@@ -633,6 +690,7 @@ pub(crate) fn executable_jumps(
                 jump_count <= MAX_EXECUTABLE_JUMPS,
                 "matched executable E9 rel32 predecessor budget of {MAX_EXECUTABLE_JUMPS} exceeded"
             );
+            let predecessors = jumps.get_mut(&target_rva).expect("verified veneer target");
             predecessors.count = predecessors
                 .count
                 .checked_add(1)
@@ -640,7 +698,6 @@ pub(crate) fn executable_jumps(
             predecessors.source_rva = rva;
         }
     }
-
     Ok(jumps)
 }
 

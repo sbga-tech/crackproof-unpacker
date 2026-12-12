@@ -2,14 +2,18 @@ use anyhow::{Context, Result, bail};
 use tracing::{debug, info};
 
 use crate::{
-    pe::{Machine, Pe},
+    pe::{Machine, Pe, PeKind, PointerWidth},
     pipeline::outcome::{CodeTransform, RecoveredProgram, StartupKind},
 };
 
 use super::{
     OutputEntry, SemanticEvidence, authenticate_sparse_output_entry,
     decode_sparse_text_pages_in_place, discover_output_entry,
-    native::amd64::discover_amd64_msvc_semantic_entry, sparse::SparsePageKey,
+    native::amd64::{
+        Amd64RuntimeFunctionIndex, discover_amd64_semantic_entry_with_index,
+        parse_amd64_runtime_functions,
+    },
+    sparse::SparsePageKey,
     unique_sparse_page_keys,
 };
 
@@ -88,21 +92,31 @@ impl SelectedOutputProfile {
     }
 }
 
-fn native_entry(mapped: &[u8], pe: &Pe) -> Result<OutputEntry> {
-    if pe.machine_kind() == Machine::Amd64
-        && let Some(entry) = discover_amd64_msvc_semantic_entry(mapped, pe)?
-    {
-        return Ok(OutputEntry::Native(entry));
+fn native_entry(
+    mapped: &[u8],
+    pe: &Pe,
+    amd64_runtime_functions: Option<&Amd64RuntimeFunctionIndex>,
+) -> Result<OutputEntry> {
+    if pe.machine_kind() == Machine::Amd64 {
+        anyhow::ensure!(
+            pe.kind() == PeKind::Pe32Plus && pe.pointer_width() == PointerWidth::U64,
+            "AMD64 semantic discovery requires a PE32+ image with 64-bit pointers"
+        );
+        return discover_amd64_semantic_entry_with_index(mapped, pe, amd64_runtime_functions)
+            .map(OutputEntry::Native);
     }
     discover_output_entry(mapped, pe)
 }
 
-fn authenticated_entry(mapped: &[u8], pe: &Pe) -> Result<OutputEntry> {
-    let entry = native_entry(mapped, pe)?;
+fn authenticated_entry(
+    mapped: &[u8],
+    pe: &Pe,
+    amd64_runtime_functions: Option<&Amd64RuntimeFunctionIndex>,
+) -> Result<OutputEntry> {
+    let entry = native_entry(mapped, pe, amd64_runtime_functions)?;
     authenticate_sparse_output_entry(mapped, pe, entry)?;
     Ok(entry)
 }
-
 pub(crate) fn select_output_entry(mapped: &mut [u8], pe: &Pe) -> Result<SelectedOutputProfile> {
     if pe.is_dll() || has_nonempty_com_descriptor(pe) {
         let raw = discover_output_entry(mapped, pe);
@@ -119,13 +133,21 @@ pub(crate) fn select_output_entry(mapped: &mut [u8], pe: &Pe) -> Result<Selected
             })
             .context("selecting DLL or managed output entry profile");
     }
+    let amd64_runtime_functions = if pe.machine_kind() == Machine::Amd64
+        && pe.kind() == PeKind::Pe32Plus
+        && pe.pointer_width() == PointerWidth::U64
+    {
+        parse_amd64_runtime_functions(mapped, pe)?
+    } else {
+        None
+    };
     let evidence = super::sparse::page_evidence(mapped, pe)?;
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     let page_keys = match evidence {
         super::sparse::PageEvidence::Unique(key) => {
             decode_sparse_text_pages_in_place(mapped, pe, key)?;
-            let entry = authenticated_entry(mapped, pe)?;
+            let entry = authenticated_entry(mapped, pe, amd64_runtime_functions.as_ref())?;
             info!(
                 ?key,
                 entry_rva = entry.entry_rva(),
@@ -137,13 +159,13 @@ pub(crate) fn select_output_entry(mapped: &mut [u8], pe: &Pe) -> Result<Selected
             });
         }
         super::sparse::PageEvidence::Partial(keys) => {
-            if let Ok(raw) = authenticated_entry(mapped, pe) {
+            if let Ok(raw) = authenticated_entry(mapped, pe, amd64_runtime_functions.as_ref()) {
                 successes.push((None, raw));
             }
             keys
         }
         super::sparse::PageEvidence::None => {
-            match native_entry(mapped, pe) {
+            match native_entry(mapped, pe, amd64_runtime_functions.as_ref()) {
                 Ok(entry) => {
                     return Ok(SelectedOutputProfile {
                         entry,
@@ -159,11 +181,10 @@ pub(crate) fn select_output_entry(mapped: &mut [u8], pe: &Pe) -> Result<Selected
         debug!(page_key = ?page_key, "testing sparse executable-page startup profile");
         decode_sparse_text_pages_in_place(mapped, pe, page_key)
             .with_context(|| format!("decoding sparse executable pages with {page_key:?}"))?;
-        let result = authenticated_entry(mapped, pe);
+        let result = authenticated_entry(mapped, pe, amd64_runtime_functions.as_ref());
         decode_sparse_text_pages_in_place(mapped, pe, page_key).with_context(|| {
             format!("restoring sparse executable pages after testing {page_key:?}")
         })?;
-
         match result {
             Ok(entry) => {
                 debug!(page_key = ?page_key, entry_rva = entry.entry_rva(), "sparse startup profile authenticated");
