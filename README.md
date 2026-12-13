@@ -65,3 +65,36 @@ Options:
 - `--silent`: emit nothing on clean success, one JSON warning on recovery with a known defect (exit 0), or one fatal JSON object on failure.
 - `-h`, `--help`: show command help.
 - `-V`, `--version`: show the version.
+
+## Testing
+
+Run the self-contained unit tests with:
+
+```sh
+cargo test
+```
+
+Real-binary tests are gated behind the `private-fixtures` feature and read their inputs from `CRACKPROOF_FIXTURE_*` environment variables. To find out which variable a local packed binary fits, run `crackproof-unpacker --dry-run --events <file>` and read `decryption.selected_controller`, `recovered_program.startup_kind`, and `imports.source` under `summary` in the final `run_completed` event. A variable that is unset or empty fails its tests with the kind of binary they need.
+
+| Variable | Required binary |
+|---|---|
+| `CRACKPROOF_FIXTURE_SHELL_DIRECTORY_MANIFEST_EXE` | Packed PE32 native EXE (`selected_controller`: `shell_directory_manifest`, `imports.source`: `crackproof_loader`) |
+| `CRACKPROOF_FIXTURE_CODEC_OPERATION_DISPATCH_EXE` | Packed PE32 native EXE (`selected_controller`: `codec_operation_dispatch`, `imports.source`: `crackproof_loader`) |
+| `CRACKPROOF_FIXTURE_CODEC_RELOCATION_DLL` | Packed PE32+ native DLL (`selected_controller`: `codec_relocation`, `startup_kind`: `native_dll_entry`) |
+| `CRACKPROOF_FIXTURE_CODEC_RELOCATION_MANAGED_DLL` | Packed PE32+ managed DLL (`selected_controller`: `codec_relocation`, `startup_kind`: `managed_dll`, `imports.source`: `pe_import_table`) |
+| `CRACKPROOF_FIXTURE_IMAGE_BASE_METADATA_BINDING_EXE` | Packed PE32+ native EXE (`selected_controller`: `image_base_metadata_binding`) |
+| `CRACKPROOF_FIXTURE_CODEC_CONTROL_METADATA_DLL` | Packed PE32+ native DLL (`selected_controller`: `codec_control_metadata`, `startup_kind`: `native_dll_entry`) |
+| `CRACKPROOF_FIXTURE_TERMINAL_PROFILE_DISPATCH_MANAGED_EXE` | Packed PE32+ managed EXE (`selected_controller`: `terminal_profile_dispatch`, `startup_kind`: `managed_exe`, `imports.source`: `pe_import_table`) |
+| `CRACKPROOF_FIXTURE_GENERIC_DETECTION_BINARIES` | One or more packed PEs as a path list (`;` on Windows, `:` on Unix) |
+
+Supply them directly in your shell or through a local Cargo config file passed with `--config`:
+
+```toml
+[env]
+CRACKPROOF_FIXTURE_SHELL_DIRECTORY_MANIFEST_EXE = "path/to/pe32_manifest.exe"
+CRACKPROOF_FIXTURE_CODEC_RELOCATION_DLL = "path/to/pe64_native.dll"
+```
+
+```sh
+cargo test --features private-fixtures --config path/to/fixtures.toml
+```

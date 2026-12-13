@@ -27,6 +27,9 @@ pub mod request;
 pub mod stage;
 pub(crate) mod stages;
 
+#[cfg(all(test, feature = "private-fixtures"))]
+pub(crate) mod private_fixtures;
+
 #[cfg(test)]
 mod tests;
 

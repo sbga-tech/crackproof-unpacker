@@ -1110,29 +1110,68 @@ pub(crate) fn rebuild_semantic_clr(
     })
 }
 
-#[cfg(all(test, feature = "private-fixtures"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "private-fixtures")]
+    use crate::pipeline::private_fixtures::PrivateFixture;
 
-    const SDDT_MAPPED: &[u8] =
-        include_bytes!("../../../../../tmp/sddt160_Assembly-CSharp_decrypted_mapped.bin");
-
-    fn source_pe() -> Pe {
-        Pe::parse_mapped(SDDT_MAPPED).expect("reviewed SDDT mapped PE")
+    #[cfg(feature = "private-fixtures")]
+    fn managed_dll_mapped() -> &'static [u8] {
+        static IMAGE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        IMAGE.get_or_init(|| {
+            let path = PrivateFixture::CodecRelocationManagedDll.path();
+            let packed =
+                std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let mut sidecar_path = path.as_os_str().to_os_string();
+            sidecar_path.push("._");
+            let sidecar = std::fs::read(&sidecar_path).ok();
+            let payload_source = sidecar.as_deref().unwrap_or(&packed);
+            let pe = Pe::parse(&packed).expect("packed managed DLL PE");
+            let family = crate::pipeline::stages::detect::detect_family(&packed, &pe)
+                .expect("CrackProof family for packed managed DLL");
+            let bootstrap = crate::pipeline::stages::payload::bootstrap::PackedBootstrap::from(
+                &family.descriptor,
+            );
+            let security_range = pe.security_directory_file_range(packed.len()).unwrap();
+            let source = crate::pipeline::stages::payload::decrypt::bind_payload_source(
+                &packed,
+                &pe,
+                payload_source,
+                bootstrap,
+                security_range.as_ref(),
+                None,
+            )
+            .expect("bound payload source for packed managed DLL");
+            crate::pipeline::stages::payload::decrypt::recover_payload_with_policy(
+                &source,
+                None,
+                crate::pipeline::stages::payload::decrypt::ProviderPolicy::Automatic,
+            )
+            .expect("decrypted mapped image for packed managed DLL")
+            .image
+        })
     }
 
+    #[cfg(feature = "private-fixtures")]
+    fn source_pe() -> Pe {
+        Pe::parse_mapped(managed_dll_mapped()).expect("mapped managed DLL PE")
+    }
+
+    #[cfg(feature = "private-fixtures")]
     fn discovery() -> LoaderDiscovery {
         crate::pipeline::stages::imports::discover_imports_in_image(
-            SDDT_MAPPED,
+            managed_dll_mapped(),
             &source_pe(),
             crate::pipeline::stages::imports::ImportProfile::Standard,
         )
         .expect("source standard import graph")
     }
 
+    #[cfg(feature = "private-fixtures")]
     fn managed_exe_source() -> (Vec<u8>, Pe, LoaderDiscovery) {
         let source = source_pe();
-        let mut mapped = SDDT_MAPPED.to_vec();
+        let mut mapped = managed_dll_mapped().to_vec();
         let characteristics_offset = source.opt.checked_sub(2).unwrap();
         let characteristics =
             get16(&mapped, characteristics_offset).unwrap() & !crate::pe::IMAGE_FILE_DLL;
@@ -1154,11 +1193,16 @@ mod tests {
         (mapped, pe, discovery)
     }
 
+    #[cfg(feature = "private-fixtures")]
     #[test]
     fn builder_emits_structural_semantic_container() {
-        let rebuilt =
-            rebuild_semantic_clr(SDDT_MAPPED, &source_pe(), &discovery(), ManagedKind::Dll)
-                .unwrap();
+        let rebuilt = rebuild_semantic_clr(
+            managed_dll_mapped(),
+            &source_pe(),
+            &discovery(),
+            ManagedKind::Dll,
+        )
+        .unwrap();
         let output_pe = Pe::parse(&rebuilt.output).unwrap();
         assert_eq!(output_pe.machine_kind(), source_pe().machine_kind());
         assert_eq!(output_pe.sections.len(), source_pe().sections.len() + 3);
@@ -1174,6 +1218,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "private-fixtures")]
     #[test]
     fn builder_emits_managed_exe_with_authenticated_entry_token() {
         let (mapped, pe, discovery) = managed_exe_source();
@@ -1250,6 +1295,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "private-fixtures")]
     #[test]
     fn managed_exe_rejects_entry_token_outside_method_table() {
         let (mut mapped, _, _) = managed_exe_source();
@@ -1277,13 +1323,14 @@ mod tests {
         assert!(error.contains("outside the metadata table"), "{error}");
     }
 
+    #[cfg(feature = "private-fixtures")]
     #[test]
     fn source_authentication_is_not_tied_to_konn_bytes_or_generated_zero_fill() {
         let pe = source_pe();
         let profile =
-            authenticate_source(SDDT_MAPPED, &pe, &discovery(), ManagedKind::Dll).unwrap();
-        let mut changed = SDDT_MAPPED.to_vec();
-        changed[0x1131] ^= 1;
+            authenticate_source(managed_dll_mapped(), &pe, &discovery(), ManagedKind::Dll).unwrap();
+        let mut changed = managed_dll_mapped().to_vec();
+        changed[usize::try_from(pe.entry_rva).unwrap()] ^= 1;
         changed[usize::try_from(profile.payload_start).unwrap()] = 0x5a;
         let changed_pe = Pe::parse_mapped(&changed).unwrap();
         let rebuilt =
@@ -1296,23 +1343,37 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "private-fixtures")]
     #[test]
     fn rejects_native_loader_state_crossing_into_clr_payload() {
         let mut discovery = discovery();
-        let profile =
-            authenticate_source(SDDT_MAPPED, &source_pe(), &discovery, ManagedKind::Dll).unwrap();
+        let profile = authenticate_source(
+            managed_dll_mapped(),
+            &source_pe(),
+            &discovery,
+            ManagedKind::Dll,
+        )
+        .unwrap();
         discovery.modules[0].destination_rva = profile.payload_start;
         assert!(
-            rebuild_semantic_clr(SDDT_MAPPED, &source_pe(), &discovery, ManagedKind::Dll,).is_err()
+            rebuild_semantic_clr(
+                managed_dll_mapped(),
+                &source_pe(),
+                &discovery,
+                ManagedKind::Dll
+            )
+            .is_err()
         );
     }
 
+    #[cfg(feature = "private-fixtures")]
     #[test]
     fn rejects_corrupt_metadata_signature() {
         let pe = source_pe();
         let metadata = pe.directory(COR20_DIRECTORY).unwrap().virtual_address;
-        let metadata_rva = get32(SDDT_MAPPED, usize::try_from(metadata).unwrap() + 8).unwrap();
-        let mut mapped = SDDT_MAPPED.to_vec();
+        let metadata_rva =
+            get32(managed_dll_mapped(), usize::try_from(metadata).unwrap() + 8).unwrap();
+        let mut mapped = managed_dll_mapped().to_vec();
         mapped[usize::try_from(metadata_rva).unwrap()] ^= 1;
         assert!(rebuild_semantic_clr(&mapped, &pe, &discovery(), ManagedKind::Dll).is_err());
     }
