@@ -47,6 +47,7 @@ pub(super) enum Profile {
 /// State established by the closed KONN-root probe.
 pub(crate) struct Probe {
     info: KonnInfo,
+    base_image: Vec<u8>,
     root_rva: u32,
     controller_image: Vec<u8>,
     header_checksum: u32,
@@ -466,8 +467,10 @@ pub(super) fn probe(
             "PE64 EXE terminal-profile-dispatch primary literal",
         )?,
     )?;
+    let base_image = root_header::output_image(source, &info)?;
     Ok(Some(Probe {
         info,
+        base_image,
         root_rva,
         controller_image,
         header_checksum,
@@ -484,13 +487,13 @@ pub(super) fn recover(
 ) -> Result<Proposal> {
     let Probe {
         info,
+        base_image,
         root_rva,
         mut controller_image,
         header_checksum,
         primary_checksum,
         primary_literal,
     } = probe;
-    let base_image = root_header::output_image(source, &info)?;
     let stage1_descriptor_rva = root_slot(
         root_rva,
         root_header::PRIMARY_DESCRIPTOR + ROOT_LAYOUT_EXTRA,

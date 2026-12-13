@@ -30,6 +30,7 @@ use super::{
 pub(crate) struct Probe {
     info: KonnInfo,
     root: u32,
+    base_image: Vec<u8>,
     controller_image: Vec<u8>,
     header_checksum: u32,
     primary_checksum: u32,
@@ -278,9 +279,14 @@ pub(super) fn probe(
         Ok(value) => value,
         Err(_) => return Ok(None),
     };
+    let base_image = match root_header::output_image(source, &info) {
+        Ok(image) => image,
+        Err(_) => return Ok(None),
+    };
     Ok(Some(Probe {
         info,
         root,
+        base_image,
         controller_image,
         header_checksum,
         primary_checksum,
@@ -296,12 +302,12 @@ pub(super) fn recover(
     let Probe {
         info,
         root,
+        base_image: output_image,
         controller_image: mut base_image,
         header_checksum,
         primary_checksum,
         primary_literal,
     } = probe;
-    let output_image = root_header::output_image(source, &info)?;
     let primary_descriptor = add_rva(
         root,
         root_header::PRIMARY_DESCRIPTOR,

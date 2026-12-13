@@ -1377,24 +1377,20 @@ pub(super) fn probe(
     );
     let root_rva = info[6];
     let (_, bootstrap_image) = shared::cached_konn_bootstrap(source, cancellation)?;
-    let anchor_rva = add_rva(root_rva, ROOT_ANCHOR_RELATIVE, "controller control base")?;
-    let primary_descriptor_rva = add_rva(
-        anchor_rva,
-        PRIMARY_DESCRIPTOR_RELATIVE,
-        "root primary descriptor",
-    )?;
-    checked_dword_stage(
-        bootstrap_image,
-        primary_descriptor_rva,
-        "root primary stage",
-    )?;
     let mut base_image = bootstrap_image.to_vec();
+    let anchor_rva = add_rva(root_rva, ROOT_ANCHOR_RELATIVE, "controller control base")?;
     let table = crc32_table();
     let offsets = [0x15d8, 0x15d4, 0x15f8, 0x15fc]
         .map(|at| rva_offset(anchor_rva, at, "root header-checksum source"));
     super::root_header::prepare_directories(&mut base_image, source, offsets)?;
     let header_checksum =
         bounded_header_checksum_list(&base_image, anchor_rva, &table, cancellation)?;
+    let primary_descriptor_rva = add_rva(
+        anchor_rva,
+        PRIMARY_DESCRIPTOR_RELATIVE,
+        "root primary descriptor",
+    )?;
+    checked_dword_stage(&base_image, primary_descriptor_rva, "root primary stage")?;
     let primary_checksum = checksum_at(
         &base_image,
         anchor_rva,

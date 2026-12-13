@@ -46,6 +46,7 @@ const IMAGE_BASE_METADATA_LENGTH: u32 = 144;
 pub(crate) struct Probe {
     info: KonnInfo,
     root_rva: u32,
+    base_image: Vec<u8>,
     primary_descriptor_rva: u32,
     stage1_rva: u32,
     stages: Descriptors,
@@ -566,8 +567,13 @@ pub(super) fn probe(
     )?;
     let stages = validate_decoded_stage1(&controller_image, &info, primary, cancellation)?;
 
+    let base_image = match root_header::output_image(source, &info) {
+        Ok(image) => image,
+        Err(_) => return Ok(None),
+    };
     Ok(Some(Probe {
         info,
+        base_image,
         root_rva,
         primary_descriptor_rva,
         stage1_rva: primary.source,
@@ -585,6 +591,7 @@ pub(super) fn recover(
 ) -> Result<Proposal> {
     let Probe {
         info,
+        base_image,
         root_rva,
         primary_descriptor_rva,
         stage1_rva,
@@ -595,7 +602,6 @@ pub(super) fn recover(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let base_image = root_header::output_image(source, &info)?;
     let Descriptors {
         descriptor: stage2_descriptor_rva,
         pairs: checksum_base_rva,

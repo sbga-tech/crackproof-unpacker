@@ -73,6 +73,7 @@ const TERMINAL_KIND: [u8; 8] = [0, 0, 0, 0x40, 1, 0, 0, 0];
 /// State established by a bounded KONN-root probe.
 pub(crate) struct Probe {
     info: KonnInfo,
+    base_image: Vec<u8>,
     controller_image: Vec<u8>,
     root_rva: u32,
     header_checksum: u32,
@@ -631,8 +632,13 @@ pub(super) fn probe(
         _ => return Ok(None),
     };
 
+    let base_image = match root_header::output_image(source, &info) {
+        Ok(image) => image,
+        Err(_) => return Ok(None),
+    };
     Ok(Some(Probe {
         info,
+        base_image,
         controller_image,
         root_rva,
         header_checksum,
@@ -649,6 +655,7 @@ pub(super) fn recover(
 ) -> Result<Proposal> {
     let Probe {
         info,
+        base_image,
         mut controller_image,
         root_rva,
         header_checksum,
@@ -658,7 +665,6 @@ pub(super) fn recover(
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
-    let base_image = root_header::output_image(source, &info)?;
     let table = crc32_table();
     let primary_descriptor_rva = add_rva(
         root_rva,

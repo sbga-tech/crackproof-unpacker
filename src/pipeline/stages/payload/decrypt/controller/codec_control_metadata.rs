@@ -34,6 +34,7 @@ pub(crate) struct Probe {
     extra: u32,
     root_checksum: u32,
     primary_checksum: u32,
+    base_image: Vec<u8>,
     primary_literal: u32,
 }
 fn not_applicable(cancellation: Option<&CancellationToken>) -> Result<Option<Probe>> {
@@ -169,6 +170,7 @@ pub(super) fn probe(
         else {
             return Ok(None);
         };
+        let base_image = root_header::output_image(source, &info)?;
         let mut image = bootstrap_image.to_vec();
         root_header::prepare(&mut image, source, root_rva, extra as usize)?;
         let table = crc32_table();
@@ -194,6 +196,7 @@ pub(super) fn probe(
         )?;
         Ok(Some(Probe {
             info,
+            base_image,
             image,
             root_rva,
             extra,
@@ -218,6 +221,7 @@ pub(super) fn recover(
 ) -> Result<ControllerProposal> {
     let Probe {
         info,
+        base_image,
         mut image,
         root_rva,
         extra,
@@ -225,7 +229,6 @@ pub(super) fn recover(
         primary_checksum,
         primary_literal,
     } = probe;
-    let base_image = root_header::output_image(source, &info)?;
     if let Some(cancellation) = cancellation {
         cancellation.checkpoint()?;
     }
